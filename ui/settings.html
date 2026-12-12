@@ -240,6 +240,18 @@
   </div>
 
   <div class="card">
+    <h2>Браузер по умолчанию</h2>
+    <div class="hint">
+      Windows не позволяет приложениям назначать себя по умолчанию без подтверждения.
+      Кнопка зарегистрирует Rust Browser в системе и откроет «Приложения по умолчанию» —
+      выбери Rust Browser в пункте «Веб-браузер».
+    </div>
+    <div class="row">
+      <button class="csvbtn" id="makedefault">Сделать браузером по умолчанию</button>
+    </div>
+  </div>
+
+  <div class="card">
     <h2>Перенести пароли из браузеров</h2>
     <div class="hint">
       Chromium-браузеры (Chrome, Edge, Brave, Яндекс) хранят логины в своей базе — браузер
@@ -435,6 +447,11 @@
   document.getElementById("memsaver").addEventListener("click", function () {
     if (!S) return;
     ipc({ cmd: "set_memory_saver", on: !S.memorySaver });
+  });
+
+  document.getElementById("makedefault").addEventListener("click", function () {
+    showStatus("Регистрирую Rust Browser…");
+    ipc({ cmd: "make_default" });
   });
 
   document.getElementById("vsearch").addEventListener("input", renderVault);

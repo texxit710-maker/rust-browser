@@ -36,11 +36,18 @@
     box-shadow: 0 2px 8px rgba(251, 84, 43, .35);
     flex: 0 0 auto;
   }
-  #tabs { display: flex; flex: 1 1 auto; min-width: 0; overflow: hidden; align-items: flex-end; }
+  #tabs {
+    display: flex; flex: 0 1 auto; min-width: 0;
+    overflow-x: auto; overflow-y: hidden;
+    align-items: flex-end;
+    scrollbar-width: none;
+  }
+  #tabs::-webkit-scrollbar { height: 0; display: none; }
+  #tabspacer { flex: 1 1 auto; min-width: 8px; }
   .tab {
     display: flex; align-items: center; gap: 7px;
     height: 30px;
-    flex: 1 1 170px; min-width: 44px; max-width: 220px;
+    flex: 0 1 190px; min-width: 40px; max-width: 220px;
     margin: 0 1px;
     padding: 0 6px 0 9px;
     border-radius: 7px 7px 0 0;
@@ -56,6 +63,19 @@
     height: 2px; border-radius: 2px 2px 0 0;
     background: #fb542b;
   }
+  .tab.pinned { flex: 0 0 40px; padding: 0; justify-content: center; }
+  .tab.pinned .ttl, .tab.pinned .x { display: none; }
+  .tab.pinned.active::after { left: 6px; right: 6px; }
+  #ctx {
+    position: fixed; z-index: 2147483647; min-width: 200px;
+    background: #232730; border: 1px solid #3a4150; border-radius: 9px;
+    padding: 5px; box-shadow: 0 12px 32px rgba(0, 0, 0, .5);
+    font-size: 12px; color: #e8eaed;
+  }
+  #ctx .mi { padding: 7px 10px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+  #ctx .mi:hover { background: #2c313b; }
+  #ctx .mi.disabled { opacity: .4; pointer-events: none; }
+  #ctx .sep { height: 1px; background: #303642; margin: 4px 6px; }
   .fav {
     width: 16px; height: 16px; border-radius: 4px;
     flex: 0 0 auto;
@@ -81,14 +101,14 @@
   #newtab {
     flex: 0 0 auto;
     align-self: center;
-    width: 26px; height: 26px;
-    margin-left: 4px;
-    border-radius: 7px;
+    width: 28px; height: 28px;
+    margin: 0 2px 0 6px;
+    border-radius: 8px;
     display: flex; align-items: center; justify-content: center;
     color: #aab0b9;
   }
   #newtab:hover { background: #22262d; color: #fff; }
-  #newtab svg { width: 14px; height: 14px; }
+  #newtab svg { width: 16px; height: 16px; }
 
   /* ── Панель навигации ───────────────────────────── */
   #toolbar {
@@ -185,6 +205,7 @@
     <button id="newtab" title="Новая вкладка (Ctrl+T)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
     </button>
+    <div id="tabspacer"></div>
   </div>
 
   <div id="toolbar">
@@ -215,6 +236,7 @@
   </div>
 
   <div id="progress"></div>
+  <div id="ctx" hidden></div>
 
 <script>
 (function () {
@@ -222,6 +244,7 @@
   const $ = (id) => document.getElementById(id);
   const tabsEl = $("tabs");
   const addr = $("addr");
+  const ctx = $("ctx");
   const btnBack = $("back");
   const btnFwd = $("forward");
   const btnReload = $("reload");
@@ -256,11 +279,56 @@
     return u.replace(/^https?:\/\//, "").replace(/\/$/, "");
   }
 
+  function hideCtx() { ctx.hidden = true; }
+  function showCtx(x, y, items) {
+    ctx.textContent = "";
+    items.forEach((it) => {
+      if (it.sep) {
+        const s = document.createElement("div");
+        s.className = "sep";
+        ctx.append(s);
+        return;
+      }
+      const mi = document.createElement("div");
+      mi.className = "mi" + (it.disabled ? " disabled" : "");
+      mi.textContent = it.label;
+      mi.addEventListener("click", (e) => {
+        e.stopPropagation();
+        hideCtx();
+        if (!it.disabled) it.action();
+      });
+      ctx.append(mi);
+    });
+    ctx.hidden = false;
+    const r = ctx.getBoundingClientRect();
+    const px = Math.min(x, window.innerWidth - r.width - 8);
+    const py = Math.min(y, window.innerHeight - r.height - 8);
+    ctx.style.left = Math.max(4, px) + "px";
+    ctx.style.top = Math.max(4, py) + "px";
+  }
+  function tabMenu(t, x, y) {
+    showCtx(x, y, [
+      {
+        label: t.pinned ? "Открепить вкладку" : "Закрепить вкладку",
+        action: () => send({ cmd: "pin_tab", id: t.id, pinned: !t.pinned }),
+      },
+      {
+        label: "Дублировать вкладку",
+        action: () => send({ cmd: "duplicate_tab", id: t.id }),
+        disabled: !t.url,
+      },
+      { sep: true },
+      { label: "Закрыть", action: () => send({ cmd: "close_tab", id: t.id }) },
+      { label: "Закрыть остальные", action: () => send({ cmd: "close_others", id: t.id }) },
+    ]);
+  }
+
   function renderTabs() {
+    const prevId = tabsEl.querySelector(".tab.active") ? tabsEl.querySelector(".tab.active").dataset.id : null;
     tabsEl.textContent = "";
     S.tabs.forEach((t, i) => {
       const el = document.createElement("div");
-      el.className = "tab" + (i === S.active ? " active" : "");
+      el.className = "tab" + (i === S.active ? " active" : "") + (t.pinned ? " pinned" : "");
       el.dataset.id = t.id;
       el.title = t.title || "";
 
@@ -275,27 +343,39 @@
         fav.textContent = "R";
         fav.style.background = "";
       }
+      el.append(fav);
 
-      const ttl = document.createElement("div");
-      ttl.className = "ttl";
-      ttl.textContent = t.title || "Новая вкладка";
+      if (!t.pinned) {
+        const ttl = document.createElement("div");
+        ttl.className = "ttl";
+        ttl.textContent = t.title || "Новая вкладка";
 
-      const x = document.createElement("button");
-      x.className = "x";
-      x.innerHTML = X_ICON;
-      x.title = "Закрыть вкладку";
-      x.addEventListener("click", (e) => {
-        e.stopPropagation();
-        send({ cmd: "close_tab", id: t.id });
-      });
+        const x = document.createElement("button");
+        x.className = "x";
+        x.innerHTML = X_ICON;
+        x.title = "Закрыть вкладку";
+        x.addEventListener("click", (e) => {
+          e.stopPropagation();
+          send({ cmd: "close_tab", id: t.id });
+        });
+        el.append(ttl, x);
+      }
 
-      el.append(fav, ttl, x);
       el.addEventListener("click", () => send({ cmd: "switch_tab", id: t.id }));
       el.addEventListener("auxclick", (e) => {
         if (e.button === 1) send({ cmd: "close_tab", id: t.id });
       });
+      el.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        tabMenu(t, e.clientX, e.clientY);
+      });
       tabsEl.append(el);
     });
+    const active = tabsEl.querySelector(".tab.active");
+    if (active && active.dataset.id !== prevId) {
+      active.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   }
 
   function render() {
@@ -325,6 +405,7 @@
 
   window.__rb = {
     apply(s) {
+      hideCtx();
       if (s && Array.isArray(s.tabs)) {
         S = s;
         render();
@@ -338,6 +419,22 @@
 
   $("newtab").addEventListener("click", () => send({ cmd: "new_tab" }));
   $("settings").addEventListener("click", () => send({ cmd: "open_settings" }));
+
+  $("tabbar").addEventListener("contextmenu", (e) => {
+    if (e.target.closest && e.target.closest(".tab")) return;
+    e.preventDefault();
+    showCtx(e.clientX, e.clientY, [
+      { label: "Новая вкладка", action: () => send({ cmd: "new_tab" }) },
+    ]);
+  });
+  $("tabbar").addEventListener("dblclick", (e) => {
+    if (e.target.closest && (e.target.closest(".tab") || e.target.closest("#newtab"))) return;
+    send({ cmd: "new_tab" });
+  });
+  document.addEventListener("click", hideCtx);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") hideCtx();
+  });
   $("engine").addEventListener("click", () => {
     send({ cmd: "set_search", engine: S.search === "google" ? "yandex" : "google" });
   });

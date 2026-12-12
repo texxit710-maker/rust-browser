@@ -323,6 +323,7 @@ struct Tab {
     loading: bool,
     internal: bool,
     settings: bool,
+    pinned: bool,
     last_active: std::time::Instant,
 }
 
@@ -383,6 +384,67 @@ fn debug_log(msg: &str) {
     }
 }
 
+// ── Регистрация браузера в Windows (HKCU, без админа) ──────────────────
+
+fn reg_add(args: &[&str]) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("reg")
+        .args(args)
+        .creation_flags(0x08000000)
+        .status();
+}
+
+fn register_as_browser() {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    if exe.is_empty() {
+        return;
+    }
+    let icon = format!("{exe},0");
+    let open_cmd = format!("\"{exe}\"");
+    let doc_cmd = format!("\"{exe}\" \"%1\"");
+    let base = r"HKCU\Software\Clients\StartMenuInternet\RustBrowser";
+    let caps = format!("{base}\\Capabilities");
+
+    reg_add(&["add", base, "/ve", "/t", "REG_SZ", "/d", "Rust Browser", "/f"]);
+    reg_add(&["add", &format!("{base}\\DefaultIcon"), "/ve", "/t", "REG_SZ", "/d", &icon, "/f"]);
+    reg_add(&["add", &format!("{base}\\shell\\open\\command"), "/ve", "/t", "REG_SZ", "/d", &open_cmd, "/f"]);
+    reg_add(&["add", &caps, "/v", "ApplicationName", "/t", "REG_SZ", "/d", "Rust Browser", "/f"]);
+    reg_add(&[
+        "add",
+        &caps,
+        "/v",
+        "ApplicationDescription",
+        "/t",
+        "REG_SZ",
+        "/d",
+        "Rust Browser — локальный браузер на Rust и WebView2",
+        "/f",
+    ]);
+    reg_add(&["add", &caps, "/v", "ApplicationIcon", "/t", "REG_SZ", "/d", &icon, "/f"]);
+    reg_add(&["add", &format!("{caps}\\URLAssociations"), "/v", "http", "/t", "REG_SZ", "/d", "RustBrowser.html", "/f"]);
+    reg_add(&["add", &format!("{caps}\\URLAssociations"), "/v", "https", "/t", "REG_SZ", "/d", "RustBrowser.html", "/f"]);
+    reg_add(&["add", &format!("{caps}\\FileAssociations"), "/v", ".html", "/t", "REG_SZ", "/d", "RustBrowser.html", "/f"]);
+    reg_add(&["add", &format!("{caps}\\FileAssociations"), "/v", ".htm", "/t", "REG_SZ", "/d", "RustBrowser.html", "/f"]);
+
+    let prog = r"HKCU\Software\Classes\RustBrowser.html";
+    reg_add(&["add", prog, "/ve", "/t", "REG_SZ", "/d", "Rust Browser Document", "/f"]);
+    reg_add(&["add", &format!("{prog}\\DefaultIcon"), "/ve", "/t", "REG_SZ", "/d", &icon, "/f"]);
+    reg_add(&["add", &format!("{prog}\\shell\\open\\command"), "/ve", "/t", "REG_SZ", "/d", &doc_cmd, "/f"]);
+    reg_add(&[
+        "add",
+        r"HKCU\Software\RegisteredApplications",
+        "/v",
+        "RustBrowser",
+        "/t",
+        "REG_SZ",
+        "/d",
+        r"Software\Clients\StartMenuInternet\RustBrowser\Capabilities",
+        "/f",
+    ]);
+}
+
 fn webview_data_dir() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -394,7 +456,7 @@ fn webview_data_dir() -> PathBuf {
 
 #[derive(Serialize, Deserialize, Default)]
 struct SessionData {
-    tabs: Vec<String>,
+    tabs: Vec<SessionTab>,
     active: usize,
     #[serde(default)]
     search: SearchEngine,
@@ -402,6 +464,32 @@ struct SessionData {
     autofill: bool,
     #[serde(default = "default_true")]
     memory_saver: bool,
+}
+
+#[derive(Serialize, Debug, Clone)]
+struct SessionTab {
+    url: String,
+    pinned: bool,
+}
+
+// Обратная совместимость: старые сессии хранят tabs как массив строк.
+impl<'de> Deserialize<'de> for SessionTab {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Str(String),
+            Obj {
+                url: String,
+                #[serde(default)]
+                pinned: bool,
+            },
+        }
+        Ok(match Repr::deserialize(d)? {
+            Repr::Str(url) => SessionTab { url, pinned: false },
+            Repr::Obj { url, pinned } => SessionTab { url, pinned },
+        })
+    }
 }
 
 fn default_true() -> bool {
@@ -579,6 +667,7 @@ impl App {
             loading: internal,
             internal,
             settings,
+            pinned: false,
             last_active: std::time::Instant::now(),
         });
         let idx = self.tabs.len() - 1;
@@ -735,6 +824,41 @@ impl App {
         self.activate(new_active);
     }
 
+    fn set_pinned(&mut self, id: u64, pinned: bool) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return };
+        if self.tabs[idx].pinned == pinned {
+            return;
+        }
+        let active_id = self.tabs.get(self.active).map(|t| t.id).unwrap_or(id);
+        self.tabs[idx].pinned = pinned;
+        let tab = self.tabs.remove(idx);
+        // Закреплённые всегда слева: вставляем после блока закреплённых.
+        let insert_at = self.tabs.iter().take_while(|t| t.pinned).count();
+        self.tabs.insert(insert_at, tab);
+        self.active = self.tabs.iter().position(|t| t.id == active_id).unwrap_or(0);
+        self.activate(self.active);
+    }
+
+    fn duplicate_tab(&mut self, id: u64) {
+        let Some(tab) = self.tab(id) else { return };
+        if tab.internal || tab.url.is_empty() {
+            return;
+        }
+        let url = tab.url.clone();
+        self.open_tab(TabInit::Url(url), false, true);
+    }
+
+    fn close_others(&mut self, id: u64) {
+        if !self.tabs.iter().any(|t| t.id == id) {
+            return;
+        }
+        // «Закрыть остальные» не трогает закреплённые вкладки.
+        self.tabs.retain(|t| t.id == id || t.pinned);
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
+            self.activate(pos);
+        }
+    }
+
     fn navigate_active(&mut self, url: &str) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.internal = false;
@@ -802,7 +926,11 @@ impl App {
 
     fn save_session(&self) {
         let data = SessionData {
-            tabs: self.tabs.iter().map(|t| t.url.clone()).collect(),
+            tabs: self
+                .tabs
+                .iter()
+                .map(|t| SessionTab { url: t.url.clone(), pinned: t.pinned })
+                .collect(),
             active: self.active,
             search: self.search,
             autofill: self.autofill,
@@ -826,6 +954,7 @@ impl App {
                     "title": if t.title.is_empty() { "Новая вкладка" } else { t.title.as_str() },
                     "url": t.url,
                     "loading": t.loading,
+                    "pinned": t.pinned,
                 })
             })
             .collect();
@@ -876,9 +1005,46 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
                 None => app.open_tab(TabInit::Page(START_PAGE), false, true),
             }
         }
-        "close_tab" => {
-            let id = v.get("id").and_then(|x| x.as_u64());
-            app.close_tab(id);
+        "close_tab" => match source {
+            CmdSource::Chrome => {
+                let id = v.get("id").and_then(|x| x.as_u64());
+                app.close_tab(id);
+            }
+            // Со страницы можно закрыть только свою (активную) вкладку.
+            CmdSource::Tab(_) => app.close_tab(None),
+        },
+        "pin_tab" => {
+            if matches!(source, CmdSource::Chrome) {
+                let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                let pinned = v.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false);
+                app.set_pinned(id, pinned);
+            }
+        }
+        "duplicate_tab" => {
+            if matches!(source, CmdSource::Chrome) {
+                let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                app.duplicate_tab(id);
+            }
+        }
+        "close_others" => {
+            if matches!(source, CmdSource::Chrome) {
+                let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                app.close_others(id);
+            }
+        }
+        "make_default" => {
+            if let Some(id) = settings_tab(app, source) {
+                register_as_browser();
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg("ms-settings:defaultapps")
+                    .creation_flags(0x08000000)
+                    .spawn();
+                app.reply_settings_result(
+                    id,
+                    "Rust Browser зарегистрирован. Выбери его в «Веб-браузер» в открывшихся настройках Windows",
+                );
+            }
         }
         "switch_tab" => {
             let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -1254,11 +1420,17 @@ fn main() {
     } else if session.tabs.is_empty() {
         app.open_tab(TabInit::Page(START_PAGE), false, true);
     } else {
-        for u in session.tabs.into_iter().take(MAX_RESTORE_TABS) {
-            if u.trim().is_empty() {
+        for st in session.tabs.into_iter().take(MAX_RESTORE_TABS) {
+            let SessionTab { url, pinned } = st;
+            if url.trim().is_empty() {
                 app.open_tab(TabInit::Page(START_PAGE), false, false);
             } else {
-                app.open_tab(TabInit::Url(u), false, false);
+                app.open_tab(TabInit::Url(url), false, false);
+            }
+            if pinned {
+                if let Some(t) = app.tabs.last_mut() {
+                    t.pinned = true;
+                }
             }
         }
         let idx = session.active.min(app.tabs.len().saturating_sub(1));
@@ -1269,6 +1441,9 @@ fn main() {
     }
     app.layout();
     app.sync_title();
+
+    // Регистрируемся как браузер (появимся в списке «Приложения по умолчанию»).
+    register_as_browser();
 
     // Раз в минуту проверяем, не пора ли выгрузить давно неактивные вкладки.
     {

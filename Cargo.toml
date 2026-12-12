@@ -1,6 +1,6 @@
 [package]
 name = "rust-browser"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Lightweight local browser: Rust shell + WebView2 engine"
 

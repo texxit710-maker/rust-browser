@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Новая вкладка</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: "Segoe UI", system-ui, sans-serif;
+    background: #12141a;
+    background-image: radial-gradient(1100px 520px at 50% -12%, #222836 0%, #151821 45%, #101218 100%);
+    color: #e8eaed;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 22px;
+    user-select: none;
+  }
+  .logo {
+    width: 86px; height: 86px;
+    border-radius: 24px;
+    background: linear-gradient(135deg, #ff7a45, #fb542b 55%, #d63a13);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 44px; color: #fff;
+    box-shadow: 0 14px 44px rgba(251, 84, 43, .32);
+  }
+  h1 { font-size: 20px; font-weight: 600; color: #d7dbe1; letter-spacing: .2px; }
+  form { width: min(640px, 86vw); }
+  #q {
+    width: 100%; height: 54px;
+    border-radius: 27px;
+    border: 1px solid #2c313b;
+    background: #1a1e26;
+    color: #e8eaed;
+    padding: 0 24px;
+    font-size: 16px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color .12s, box-shadow .12s;
+  }
+  #q::placeholder { color: #6e747d; }
+  #q:focus {
+    border-color: rgba(251, 84, 43, .65);
+    box-shadow: 0 0 0 4px rgba(251, 84, 43, .13);
+  }
+  .links {
+    display: grid;
+    grid-template-columns: repeat(4, 96px);
+    gap: 18px 20px;
+    margin-top: 10px;
+  }
+  .chip {
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    text-decoration: none;
+    color: #aeb4bd;
+    font-size: 12px;
+    border-radius: 12px;
+    padding: 6px 0;
+  }
+  .chip .ic {
+    width: 52px; height: 52px;
+    border-radius: 14px;
+    background: #1e232c;
+    border: 1px solid #2a2f39;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 19px; font-weight: 700; color: #e8eaed;
+    transition: background .12s, border-color .12s, transform .12s;
+  }
+  .chip:hover .ic { background: #262c37; border-color: #3a4150; transform: translateY(-2px); }
+  .chip:hover { color: #e8eaed; }
+  .hint { color: #5f656e; font-size: 12px; margin-top: 12px; }
+</style>
+</head>
+<body>
+  <div class="logo">R</div>
+  <h1>Rust Browser</h1>
+
+  <form id="f">
+    <input id="q" autocomplete="off" autofocus
+           placeholder="Поиск в Google или адрес сайта">
+  </form>
+
+  <div class="links">
+    <a class="chip" href="https://www.google.com"><span class="ic" style="color:#8ab4f8">G</span>Google</a>
+    <a class="chip" href="https://www.youtube.com"><span class="ic" style="color:#ff4e45">▶</span>YouTube</a>
+    <a class="chip" href="https://vk.com"><span class="ic" style="color:#5181b8">VK</span>ВКонтакте</a>
+    <a class="chip" href="https://web.telegram.org"><span class="ic" style="color:#54a9eb">TG</span>Telegram</a>
+    <a class="chip" href="https://ozon.ru"><span class="ic" style="color:#3f8cff">O</span>Ozon</a>
+    <a class="chip" href="https://www.wildberries.ru"><span class="ic" style="color:#cb11ab">WB</span>Wildberries</a>
+    <a class="chip" href="https://github.com"><span class="ic">GH</span>GitHub</a>
+    <a class="chip" href="https://ru.wikipedia.org"><span class="ic" style="color:#d8d8d8">W</span>Википедия</a>
+  </div>
+
+  <div class="hint">Ctrl+T — новая вкладка &nbsp;·&nbsp; Ctrl+L — адресная строка &nbsp;·&nbsp; Ctrl+Tab — переключение</div>
+
+<script>
+(function () {
+  const q = document.getElementById("q");
+  const f = document.getElementById("f");
+  f.addEventListener("submit", function (e) {
+    e.preventDefault();
+    const v = q.value.trim();
+    if (!v) return;
+    if (window.ipc) {
+      window.ipc.postMessage(JSON.stringify({ cmd: "navigate", url: v }));
+    } else {
+      location.href = "https://yandex.ru/search/?text=" + encodeURIComponent(v);
+    }
+  });
+})();
+</script>
+</body>
+</html>

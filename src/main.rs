@@ -1,0 +1,1212 @@
+// Rust Browser — локальный браузер: Rust-оболочка + системный WebView2 (Chromium).
+// Оболочка (окно, вкладки, адресная строка, навигация, сессия) — на Rust.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod passwords;
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::{Window, WindowBuilder};
+use wry::{PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+
+use passwords::{Credential, Vault};
+
+const CHROME_H: f64 = 84.0;
+const MAX_RESTORE_TABS: usize = 10;
+const DEFAULT_TITLE: &str = "Rust Browser";
+// Принудительный русский язык движка (иначе сайты вроде Roblox могут
+// отдать арабский/другой язык по своей гео-логике).
+const LANG_ARGS: &str = "--lang=ru-RU --accept-lang=ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7";
+
+const CHROME_HTML: &str = include_str!("../ui/chrome.html");
+const START_PAGE: &str = include_str!("../ui/start.html");
+const SETTINGS_PAGE: &str = include_str!("../ui/settings.html");
+// 64x64 RGBA, сгенерирован tools/make-icon.ps1 — иконка окна/панели задач.
+const ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
+
+// Скрипт, который живёт в каждой открытой странице: горячие клавиши браузера
+// и менеджер паролей (подсказка «заполнить», сохранение после входа).
+const CONTENT_INIT_JS: &str = r#"
+(function () {
+  if (window.__rustBrowserHooked) return;
+  window.__rustBrowserHooked = true;
+  function send(o) { try { window.ipc.postMessage(JSON.stringify(o)); } catch (e) {} }
+
+  document.addEventListener('keydown', function (e) {
+    var k = (e.key || '').toLowerCase();
+    var cmd = null;
+    if (e.ctrlKey && !e.shiftKey && k === 't') cmd = 'new_tab';
+    else if (e.ctrlKey && !e.shiftKey && k === 'w') cmd = 'close_tab';
+    else if (e.ctrlKey && k === 'l') cmd = 'focus_addr';
+    else if (k === 'f5' || (e.ctrlKey && k === 'r')) cmd = 'reload';
+    else if (e.altKey && e.key === 'ArrowLeft') cmd = 'back';
+    else if (e.altKey && e.key === 'ArrowRight') cmd = 'forward';
+    else if (e.ctrlKey && e.key === 'Tab') cmd = 'cycle_tab';
+    else if (e.key === 'F12' || (e.ctrlKey && e.shiftKey && k === 'i')) cmd = 'devtools';
+    if (cmd) { e.preventDefault(); e.stopPropagation(); send({ cmd: cmd }); }
+  }, true);
+  document.addEventListener('auxclick', function (e) {
+    if (e.button !== 1) return;
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (a) { e.preventDefault(); send({ cmd: 'new_tab', url: a.href }); }
+  }, true);
+  document.addEventListener('click', function (e) {
+    if (!e.ctrlKey) return;
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (a) { e.preventDefault(); send({ cmd: 'new_tab', url: a.href }); }
+  }, true);
+
+  var isTop = false;
+  try { isTop = window.top === window; } catch (e) { isTop = false; }
+  var http = location.protocol === 'http:' || location.protocol === 'https:';
+  if (!http || !isTop) return;
+
+  var css = 'position:fixed;z-index:2147483647;font:12px/1.35 Segoe UI,system-ui,sans-serif;color:#e8eaed;background:#1f232b;border:1px solid #3a4150;border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.45);user-select:none';
+  var creds = [];
+  var pill = null, menu = null, fieldMenu = null, chip = null, lastFill = 0, asked = false, moTimer = 0;
+
+  function fields() {
+    return [].slice.call(document.querySelectorAll('input[type=password]')).filter(function (el) {
+      var r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && !el.disabled;
+    });
+  }
+  function userField(pw) {
+    var scope = pw.form || document;
+    var list = [].slice.call(scope.querySelectorAll('input')).filter(function (el) {
+      var t = (el.getAttribute('type') || 'text').toLowerCase();
+      return (t === 'text' || t === 'email' || t === 'tel') &&
+        (el.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING);
+    });
+    return list.length ? list[list.length - 1] : null;
+  }
+  function setVal(el, v) {
+    var set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    set.call(el, v);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  function hideMenu() { if (menu) { menu.remove(); menu = null; } }
+  function hideFieldMenu() { if (fieldMenu) { fieldMenu.remove(); fieldMenu = null; } }
+
+  // Маленький «ключик» у поля пароля — постоянная подсказка автозаполнения.
+  function renderChip() {
+    var pws = fields();
+    if (!creds.length || !pws.length) {
+      if (chip) chip.style.display = 'none';
+      return;
+    }
+    var pw = pws[0];
+    if (!chip) {
+      chip = document.createElement('div');
+      chip.textContent = '🔑';
+      chip.title = 'Заполнить сохранённый пароль';
+      chip.style.cssText = 'position:fixed;z-index:2147483646;width:24px;height:24px;border-radius:7px;background:#1f232b;border:1px solid #3a4150;display:flex;align-items:center;justify-content:center;font-size:13px;cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,.35)';
+      chip.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        showFieldMenu(pw);
+      });
+      document.documentElement.appendChild(chip);
+    }
+    var r = pw.getBoundingClientRect();
+    var left = r.right + 6;
+    if (left + 26 > window.innerWidth) {
+      left = Math.max(2, r.left - 28);
+    }
+    chip.style.display = 'flex';
+    chip.style.top = (r.top + r.height / 2 - 12) + 'px';
+    chip.style.left = left + 'px';
+  }
+
+  // Подсказка рядом с полем пароля (по фокусу/клику) — как автозаполнение в Chrome.
+  function showFieldMenu(anchorEl) {
+    hideMenu();
+    hideFieldMenu();
+    if (!creds.length) return;
+    var pw = anchorEl || fields()[0];
+    if (!pw) return;
+    var rect = pw.getBoundingClientRect();
+    var m = document.createElement('div');
+    m.style.cssText = css + ';padding:6px;min-width:220px;max-width:340px;max-height:240px;overflow:auto;overscroll-behavior:contain';
+    var top = rect.bottom + 6;
+    if (top + 260 > window.innerHeight) {
+      top = Math.max(8, rect.top - 250);
+    }
+    m.style.top = top + 'px';
+    m.style.left = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - 350)) + 'px';
+    m.style.right = 'auto';
+    m.style.bottom = 'auto';
+    creds.forEach(function (c) {
+      var row = document.createElement('div');
+      row.style.cssText = 'padding:8px 10px;border-radius:7px;cursor:pointer;font:13px Segoe UI,system-ui;color:#e8eaed;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+      row.textContent = c.u || '(без имени)';
+      row.addEventListener('mouseenter', function () { row.style.background = '#2c313b'; });
+      row.addEventListener('mouseleave', function () { row.style.background = ''; });
+      row.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        hideFieldMenu();
+        send({ cmd: 'fill_pw', index: c.i });
+      });
+      m.appendChild(row);
+    });
+    document.documentElement.appendChild(m);
+    fieldMenu = m;
+  }
+
+  function ensurePill() {
+    if (!pill) {
+      pill = document.createElement('div');
+      pill.style.cssText = css + ';right:16px;bottom:16px;padding:9px 13px;cursor:pointer;display:none;align-items:center;gap:8px';
+      pill.addEventListener('click', function () {
+        if (creds.length === 1) send({ cmd: 'fill_pw', index: 0 });
+        else showFieldMenu(fields()[0]);
+      });
+      document.documentElement.appendChild(pill);
+    }
+    return pill;
+  }
+  function renderPill() {
+    renderChip();
+    var p = ensurePill();
+    if (!creds.length || !fields().length) { p.style.display = 'none'; hideMenu(); return; }
+    p.style.display = 'flex';
+    p.textContent = '';
+    var k = document.createElement('span');
+    k.textContent = '🔑';
+    var t = document.createElement('span');
+    t.textContent = creds.length === 1 ? 'Заполнить пароль' : 'Пароли (' + creds.length + ')';
+    p.append(k, t);
+  }
+  function toggleMenu() {
+    if (menu) { hideMenu(); return; }
+    if (!creds.length) return;
+    menu = document.createElement('div');
+    menu.style.cssText = css + ';right:16px;bottom:58px;padding:6px;min-width:190px;max-width:300px;max-height:240px;overflow:auto';
+    creds.forEach(function (c) {
+      var row = document.createElement('div');
+      row.style.cssText = 'padding:7px 10px;border-radius:7px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+      row.textContent = c.u || '(без имени)';
+      row.addEventListener('mouseenter', function () { row.style.background = '#2c313b'; });
+      row.addEventListener('mouseleave', function () { row.style.background = ''; });
+      row.addEventListener('click', function (e) {
+        e.stopPropagation();
+        hideMenu();
+        send({ cmd: 'fill_pw', index: c.i });
+      });
+      menu.appendChild(row);
+    });
+    document.documentElement.appendChild(menu);
+  }
+
+  window.__rbPw = {
+    show: function (list) { creds = Array.isArray(list) ? list : []; renderPill(); },
+    fill: function (username, password) {
+      var pw = fields()[0];
+      if (!pw) return;
+      var u = userField(pw);
+      if (u && username) setVal(u, username);
+      setVal(pw, password);
+      lastFill = Date.now();
+      hideMenu();
+      hideFieldMenu();
+      renderPill();
+    }
+  };
+
+  function askSave(user, pass) {
+    if (asked) return;
+    asked = true;
+    var card = document.createElement('div');
+    card.style.cssText = css + ';right:16px;bottom:16px;padding:14px;width:320px';
+    var title = document.createElement('div');
+    title.textContent = 'Сохранить пароль для ' + location.hostname + '?';
+    title.style.cssText = 'font-weight:600;margin-bottom:8px';
+    var name = document.createElement('div');
+    name.textContent = user || '(без имени)';
+    name.style.cssText = 'color:#9aa1aa;margin-bottom:12px;word-break:break-all';
+    var row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:8px;justify-content:flex-end';
+    var no = document.createElement('button');
+    no.textContent = 'Не надо';
+    no.style.cssText = 'background:#2c313b;border:none;color:#cfd4da;border-radius:7px;padding:6px 12px;cursor:pointer';
+    var yes = document.createElement('button');
+    yes.textContent = 'Сохранить';
+    yes.style.cssText = 'background:#fb542b;border:none;color:#fff;border-radius:7px;padding:6px 12px;cursor:pointer;font-weight:600';
+    function close() { card.remove(); asked = false; }
+    no.addEventListener('click', close);
+    yes.addEventListener('click', function () { send({ cmd: 'save_pw', username: user, password: pass }); close(); });
+    row.append(no, yes);
+    card.append(title, name, row);
+    document.documentElement.appendChild(card);
+    setTimeout(function () { if (card.isConnected) { card.remove(); asked = false; } }, 20000);
+  }
+
+  document.addEventListener('submit', function () {
+    var pw = fields()[0];
+    if (!pw || !pw.value) return;
+    if (Date.now() - lastFill < 5000) return;
+    var u = userField(pw);
+    askSave(u ? u.value : '', pw.value);
+  }, true);
+
+  function boot() {
+    if (!document.documentElement) return;
+    new MutationObserver(function () {
+      clearTimeout(moTimer);
+      moTimer = setTimeout(renderPill, 400);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+
+    // Фокус/клик в поле пароля → список сохранённых логинов рядом с полем.
+    document.addEventListener('focusin', function (e) {
+      var el = e.target;
+      if (el && el.matches && el.matches('input[type=password]')) {
+        setTimeout(function () { showFieldMenu(el); }, 60);
+      }
+    }, true);
+    document.addEventListener('mousedown', function (e) {
+      if (fieldMenu && !fieldMenu.contains(e.target)) hideFieldMenu();
+    }, true);
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') hideFieldMenu();
+    }, true);
+    // Скролл страницы закрывает меню, но скролл ВНУТРИ меню — нет.
+    document.addEventListener('scroll', function (e) {
+      renderChip();
+      if (fieldMenu && e.target && fieldMenu.contains(e.target)) return;
+      hideFieldMenu();
+    }, true);
+    window.addEventListener('resize', renderChip);
+
+    send({ cmd: 'creds_info' });
+    renderPill();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+})();
+"#;
+
+#[derive(Debug)]
+enum UserEvent {
+    ChromeIpc(String),
+    ContentIpc(u64, String),
+    Title(u64, String),
+    Load(u64, bool, String),
+    Nav(u64, String),
+    NewWindow(String),
+    ChromeReady,
+}
+
+struct Tab {
+    id: u64,
+    webview: WebView,
+    title: String,
+    url: String,
+    loading: bool,
+    internal: bool,
+    settings: bool,
+}
+
+enum TabInit {
+    Url(String),
+    Page(&'static str),
+}
+
+struct App {
+    window: Window,
+    chrome: WebView,
+    web_context: wry::WebContext,
+    proxy: EventLoopProxy<UserEvent>,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: u64,
+    chrome_ready: bool,
+    search: SearchEngine,
+    autofill: bool,
+    vault: Vault,
+}
+
+fn make_rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect {
+        position: wry::dpi::LogicalPosition::new(x, y).into(),
+        size: wry::dpi::LogicalSize::new(w.max(1.0), h.max(1.0)).into(),
+    }
+}
+
+fn data_dir() -> PathBuf {
+    let base = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default());
+    let dir = base.join("RustBrowser");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn session_path() -> PathBuf {
+    data_dir().join("session.json")
+}
+
+fn vault_path() -> PathBuf {
+    data_dir().join("vault.bin")
+}
+
+fn debug_log(msg: &str) {
+    use std::io::Write;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = data_dir().join("debug.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
+
+fn webview_data_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| data_dir());
+    let dir = base.join("RustBrowser").join("WebView2");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct SessionData {
+    tabs: Vec<String>,
+    active: usize,
+    #[serde(default)]
+    search: SearchEngine,
+    #[serde(default = "default_true")]
+    autofill: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Default, Debug)]
+#[serde(rename_all = "lowercase")]
+enum SearchEngine {
+    Yandex,
+    #[default]
+    Google,
+}
+
+impl SearchEngine {
+    fn label(self) -> &'static str {
+        match self {
+            SearchEngine::Yandex => "yandex",
+            SearchEngine::Google => "google",
+        }
+    }
+
+    fn search_url(self, query: &str) -> String {
+        match self {
+            SearchEngine::Yandex => format!("https://yandex.ru/search/?text={}", percent_encode(query)),
+            SearchEngine::Google => format!("https://www.google.com/search?q={}", percent_encode(query)),
+        }
+    }
+}
+
+fn load_session() -> SessionData {
+    std::fs::read_to_string(session_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn is_probably_url(t: &str) -> bool {
+    if t.contains(' ') || t.contains('"') {
+        return false;
+    }
+    let host = t.split('/').next().unwrap_or("");
+    if host.eq_ignore_ascii_case("localhost") || host.starts_with("localhost:") {
+        return true;
+    }
+    // IPv4 / IPv6 в скобках
+    let bare = host.split(':').next().unwrap_or(host);
+    if bare.chars().all(|c| c.is_ascii_digit() || c == '.') && bare.matches('.').count() == 3 {
+        return true;
+    }
+    host.contains('.')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':' || c == '[' || c == ']')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+}
+
+fn resolve_input(raw: &str, engine: SearchEngine) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://") || lower.starts_with("about:") {
+        return Some(t.to_string());
+    }
+    if is_probably_url(t) {
+        return Some(format!("https://{}", t));
+    }
+    Some(engine.search_url(t))
+}
+
+impl App {
+    fn layout(&mut self) {
+        let scale = self.window.scale_factor();
+        let size = self.window.inner_size();
+        let w = (size.width as f64 / scale).max(1.0);
+        let h = (size.height as f64 / scale).max(1.0);
+        let _ = self.chrome.set_bounds(make_rect(0.0, 0.0, w, CHROME_H));
+        let content_h = (h - CHROME_H).max(1.0);
+        for tab in &self.tabs {
+            let _ = tab.webview.set_bounds(make_rect(0.0, CHROME_H, w, content_h));
+        }
+    }
+
+    fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    fn tab(&self, id: u64) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    fn open_tab(&mut self, init: TabInit, settings: bool, activate: bool) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let internal = matches!(&init, TabInit::Page(_));
+        let initial_url = match &init {
+            TabInit::Url(u) => u.clone(),
+            TabInit::Page(_) => String::new(),
+        };
+
+        let p_ipc = self.proxy.clone();
+        let p_title = self.proxy.clone();
+        let p_load = self.proxy.clone();
+        let p_nav = self.proxy.clone();
+        let p_new = self.proxy.clone();
+
+        let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
+            .with_bounds(make_rect(0.0, CHROME_H, 100.0, 100.0))
+            .with_initialization_script(CONTENT_INIT_JS)
+            .with_additional_browser_args(LANG_ARGS)
+            .with_clipboard(true)
+            .with_devtools(true)
+            .with_ipc_handler(move |req| {
+                let _ = p_ipc.send_event(UserEvent::ContentIpc(id, req.body().clone()));
+            })
+            .with_document_title_changed_handler(move |title| {
+                let _ = p_title.send_event(UserEvent::Title(id, title));
+            })
+            .with_on_page_load_handler(move |ev, url| {
+                let finished = matches!(ev, PageLoadEvent::Finished);
+                let _ = p_load.send_event(UserEvent::Load(id, finished, url));
+            })
+            .with_navigation_handler(move |url| {
+                let _ = p_nav.send_event(UserEvent::Nav(id, url));
+                true
+            })
+            .with_new_window_req_handler(move |url, _features| {
+                let _ = p_new.send_event(UserEvent::NewWindow(url));
+                wry::NewWindowResponse::Deny
+            });
+
+        builder = match init {
+            TabInit::Url(u) => builder.with_url(u),
+            TabInit::Page(html) => builder.with_html(html),
+        };
+
+        let webview = match builder.build_as_child(&self.window) {
+            Ok(wv) => wv,
+            Err(e) => {
+                eprintln!("[rust-browser] не удалось создать WebView: {e}");
+                return;
+            }
+        };
+        let _ = webview.set_visible(false);
+
+        self.tabs.push(Tab {
+            id,
+            webview,
+            title: if internal { "Новая вкладка".to_string() } else { String::new() },
+            url: initial_url,
+            loading: internal,
+            internal,
+            settings,
+        });
+        let idx = self.tabs.len() - 1;
+        if activate {
+            self.activate(idx);
+        } else {
+            self.layout();
+        }
+    }
+
+    fn open_settings_tab(&mut self) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.settings) {
+            self.activate(idx);
+            return;
+        }
+        self.open_tab(TabInit::Page(SETTINGS_PAGE), true, true);
+    }
+
+    fn settings_snapshot(&self) -> Value {
+        let browsers: Vec<Value> = passwords::browser_dirs()
+            .iter()
+            .map(|(key, label, dir)| {
+                json!({
+                    "key": key,
+                    "label": label,
+                    "found": dir.join("Default").join("Login Data").exists(),
+                })
+            })
+            .collect();
+        let vault: Vec<Value> = self
+            .vault
+            .entries
+            .iter()
+            .map(|e| json!({ "host": e.host, "username": e.username }))
+            .collect();
+        json!({
+            "search": self.search.label(),
+            "autofill": self.autofill,
+            "vaultCount": self.vault.count(),
+            "vault": vault,
+            "browsers": browsers,
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+    }
+
+    fn reply_settings(&self, tab_id: u64) {
+        if let Some(t) = self.tab(tab_id) {
+            let payload = self.settings_snapshot();
+            let js = format!("window.__rs && window.__rs.apply({payload});");
+            let _ = t.webview.evaluate_script(&js);
+        }
+    }
+
+    fn reply_settings_result(&self, tab_id: u64, message: &str) {
+        if let Some(t) = self.tab(tab_id) {
+            let js = format!(
+                "window.__rs && window.__rs.result({});",
+                json!({ "message": message })
+            );
+            let _ = t.webview.evaluate_script(&js);
+        }
+    }
+
+    fn save_vault(&self) {
+        let _ = passwords::save_vault(&vault_path(), &self.vault);
+    }
+
+    fn activate(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.active = idx;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let _ = tab.webview.set_visible(i == idx);
+        }
+        if let Some(tab) = self.tabs.get(idx) {
+            let _ = tab.webview.focus();
+        }
+        self.layout();
+        self.push_state();
+        self.sync_title();
+        self.save_session();
+    }
+
+    fn close_tab(&mut self, id: Option<u64>) {
+        let idx = match id {
+            Some(id) => self.tabs.iter().position(|t| t.id == id),
+            None => Some(self.active),
+        };
+        let Some(idx) = idx else { return };
+        let tab = self.tabs.remove(idx);
+        let _ = tab.webview.set_visible(false);
+        drop(tab);
+        if self.tabs.is_empty() {
+            self.open_tab(TabInit::Page(START_PAGE), false, true);
+            return;
+        }
+        let new_active = if idx < self.active {
+            self.active - 1
+        } else {
+            idx.min(self.tabs.len() - 1)
+        };
+        self.activate(new_active);
+    }
+
+    fn navigate_active(&mut self, url: &str) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.internal = false;
+            tab.url = url.to_string();
+            tab.loading = true;
+            let _ = tab.webview.load_url(url);
+        }
+        self.push_state();
+        self.save_session();
+    }
+
+    fn eval_active(&self, js: &str) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let _ = tab.webview.evaluate_script(js);
+        }
+    }
+
+    fn reload_active(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.loading = true;
+            if tab.internal {
+                let _ = tab.webview.load_html(START_PAGE);
+            } else {
+                let _ = tab.webview.reload();
+            }
+        }
+        self.push_state();
+    }
+
+    fn home_active(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.internal = true;
+            tab.url.clear();
+            tab.title = "Новая вкладка".to_string();
+            tab.loading = true;
+            let _ = tab.webview.load_html(START_PAGE);
+        }
+        self.push_state();
+        self.sync_title();
+        self.save_session();
+    }
+
+    fn cycle_tab(&mut self) {
+        if self.tabs.len() > 1 {
+            self.activate((self.active + 1) % self.tabs.len());
+        }
+    }
+
+    fn sync_title(&self) {
+        let title = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.title.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| DEFAULT_TITLE.to_string());
+        let full = if title == DEFAULT_TITLE { title } else { format!("{title} — {DEFAULT_TITLE}") };
+        self.window.set_title(&full);
+    }
+
+    fn save_session(&self) {
+        let data = SessionData {
+            tabs: self.tabs.iter().map(|t| t.url.clone()).collect(),
+            active: self.active,
+            search: self.search,
+            autofill: self.autofill,
+        };
+        if let Ok(s) = serde_json::to_string(&data) {
+            let _ = std::fs::write(session_path(), s);
+        }
+    }
+
+    fn push_state(&self) {
+        if !self.chrome_ready {
+            return;
+        }
+        let tabs: Vec<Value> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "title": if t.title.is_empty() { "Новая вкладка" } else { t.title.as_str() },
+                    "url": t.url,
+                    "loading": t.loading,
+                })
+            })
+            .collect();
+        let active = self.tabs.get(self.active);
+        let payload = json!({
+            "tabs": tabs,
+            "active": self.active,
+            "url": active.map(|t| t.url.clone()).unwrap_or_default(),
+            "loading": active.map(|t| t.loading).unwrap_or(false),
+            "canBack": active.map(|t| t.webview.can_go_back().unwrap_or(false)).unwrap_or(false),
+            "canForward": active.map(|t| t.webview.can_go_forward().unwrap_or(false)).unwrap_or(false),
+            "search": self.search.label(),
+        });
+        let js = format!("window.__rb && window.__rb.apply({payload});");
+        let _ = self.chrome.evaluate_script(&js);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CmdSource {
+    Chrome,
+    Tab(u64),
+}
+
+fn settings_tab(app: &App, source: CmdSource) -> Option<u64> {
+    match source {
+        CmdSource::Tab(id) => app.tab(id).filter(|t| t.settings).map(|t| t.id),
+        CmdSource::Chrome => None,
+    }
+}
+
+fn page_tab(app: &App, source: CmdSource) -> Option<u64> {
+    match source {
+        CmdSource::Tab(id) => app.tab(id).filter(|t| !t.internal).map(|t| t.id),
+        CmdSource::Chrome => None,
+    }
+}
+
+fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
+    let cmd = v.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+    match cmd {
+        "new_tab" => {
+            let u = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+            let url = if u.trim().is_empty() { None } else { resolve_input(u, app.search) };
+            match url {
+                Some(u) => app.open_tab(TabInit::Url(u), false, true),
+                None => app.open_tab(TabInit::Page(START_PAGE), false, true),
+            }
+        }
+        "close_tab" => {
+            let id = v.get("id").and_then(|x| x.as_u64());
+            app.close_tab(id);
+        }
+        "switch_tab" => {
+            let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+            if let Some(idx) = app.tabs.iter().position(|t| t.id == id) {
+                app.activate(idx);
+            }
+        }
+        "navigate" => {
+            let text = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+            if let Some(url) = resolve_input(text, app.search) {
+                app.navigate_active(&url);
+            }
+        }
+        "back" => app.eval_active("history.back()"),
+        "forward" => app.eval_active("history.forward()"),
+        "reload" => app.reload_active(),
+        "stop" => app.eval_active("window.stop()"),
+        "home" => app.home_active(),
+        "cycle_tab" => app.cycle_tab(),
+        "focus_addr" => {
+            let _ = app.chrome.focus();
+            let _ = app.chrome.evaluate_script("window.__rb && window.__rb.focusAddr();");
+        }
+        "open_settings" => app.open_settings_tab(),
+        "close_settings" => {
+            if let CmdSource::Tab(id) = source {
+                app.close_tab(Some(id));
+            }
+        }
+        "get_settings" => {
+            if let Some(id) = settings_tab(app, source) {
+                app.reply_settings(id);
+            }
+        }
+        "set_autofill" => {
+            if let Some(id) = settings_tab(app, source) {
+                app.autofill = v.get("on").and_then(|x| x.as_bool()).unwrap_or(app.autofill);
+                app.save_session();
+                app.reply_settings(id);
+                let msg = if app.autofill { "Автозаполнение включено" } else { "Автозаполнение выключено" };
+                app.reply_settings_result(id, msg);
+            }
+        }
+        "import_browser" => {
+            if let Some(id) = settings_tab(app, source) {
+                let key = v.get("browser").and_then(|x| x.as_str()).unwrap_or("");
+                let report = passwords::import_browser(key);
+                let total = report.credentials.len();
+                let mut added = 0usize;
+                for c in report.credentials {
+                    if app.vault.add_or_update(c) {
+                        added += 1;
+                    }
+                }
+                app.save_vault();
+                let message = if !report.db_found {
+                    "Профиль браузера не найден".to_string()
+                } else if report.key_missing {
+                    "Не удалось прочитать ключ шифрования браузера".to_string()
+                } else if total == 0 && report.skipped > 0 {
+                    format!(
+                        "Ничего не расшифровано: {} записей защищены App-Bound (v20). Используйте экспорт CSV",
+                        report.skipped
+                    )
+                } else {
+                    format!("Импортировано {} (новых {}), не расшифровано {}", total, added, report.skipped)
+                };
+                app.reply_settings(id);
+                app.reply_settings_result(id, &message);
+            }
+        }
+        "import_csv" => {
+            if let Some(id) = settings_tab(app, source) {
+                let csv = v.get("csv").and_then(|x| x.as_str()).unwrap_or("");
+                let parsed = passwords::parse_password_file(csv);
+                let total = parsed.len();
+                let mut added = 0usize;
+                for c in parsed {
+                    if app.vault.add_or_update(c) {
+                        added += 1;
+                    }
+                }
+                app.save_vault();
+                let message = if total == 0 {
+                    "В файле не найдено строк с URL и паролем".to_string()
+                } else {
+                    format!("Импортировано из файла {} (новых {})", total, added)
+                };
+                app.reply_settings(id);
+                app.reply_settings_result(id, &message);
+            }
+        }
+        "clear_vault" => {
+            if let Some(id) = settings_tab(app, source) {
+                app.vault.clear();
+                app.save_vault();
+                app.reply_settings(id);
+                app.reply_settings_result(id, "Все сохранённые пароли удалены");
+            }
+        }
+        "list_vault" => {
+            if let Some(id) = settings_tab(app, source) {
+                app.reply_settings(id);
+            }
+        }
+        "reveal_pw" => {
+            if let Some(id) = settings_tab(app, source) {
+                let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                if let Some(entry) = app.vault.entries.get(index) {
+                    let pw = serde_json::to_string(&entry.password).unwrap_or_default();
+                    let user = serde_json::to_string(&entry.username).unwrap_or_default();
+                    let js = format!("window.__rs && window.__rs.reveal({index}, {user}, {pw});");
+                    if let Some(t) = app.tab(id) {
+                        let _ = t.webview.evaluate_script(&js);
+                    }
+                }
+            }
+        }
+        "delete_cred" => {
+            if let Some(id) = settings_tab(app, source) {
+                let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                if index < app.vault.entries.len() {
+                    let removed = app.vault.entries.remove(index);
+                    app.save_vault();
+                    app.reply_settings(id);
+                    app.reply_settings_result(id, &format!("Пароль для {} удалён", removed.host));
+                }
+            }
+        }
+        "add_cred" => {
+            if let Some(id) = settings_tab(app, source) {
+                let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let username = v.get("username").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let password = v.get("password").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let host = passwords::normalize_host(&host);
+                if host.is_empty() || password.is_empty() {
+                    app.reply_settings_result(id, "Нужен сайт и пароль");
+                } else if app.vault.add_or_update(Credential { host, username, password }) {
+                    app.save_vault();
+                    app.reply_settings(id);
+                    app.reply_settings_result(id, "Пароль добавлен");
+                } else {
+                    app.save_vault();
+                    app.reply_settings(id);
+                    app.reply_settings_result(id, "Пароль обновлён");
+                }
+            }
+        }
+        "creds_info" => {
+            if !app.autofill {
+                return;
+            }
+            if let Some(id) = page_tab(app, source) {
+                let Some(url) = app.tab(id).map(|t| t.url.clone()) else { return };
+                let creds = app.vault.for_host(&url);
+                debug_log(&format!(
+                    "creds_info tab={id} url={url} count={}",
+                    creds.len()
+                ));
+                let list: Vec<Value> = creds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| json!({ "u": c.username, "i": i }))
+                    .collect();
+                if let Some(t) = app.tab(id) {
+                    let js = format!("window.__rbPw && window.__rbPw.show({});", Value::Array(list));
+                    let _ = t.webview.evaluate_script(&js);
+                }
+            }
+        }
+        "fill_pw" => {
+            if let Some(id) = page_tab(app, source) {
+                let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                let Some(url) = app.tab(id).map(|t| t.url.clone()) else { return };
+                let creds = app.vault.for_host(&url);
+                debug_log(&format!("fill_pw tab={id} index={index} found={}", creds.get(index).is_some()));
+                if let Some(c) = creds.get(index) {
+                    if let Some(t) = app.tab(id) {
+                        let u = serde_json::to_string(&c.username).unwrap_or_default();
+                        let p = serde_json::to_string(&c.password).unwrap_or_default();
+                        let js = format!("window.__rbPw && window.__rbPw.fill({u}, {p});");
+                        let _ = t.webview.evaluate_script(&js);
+                    }
+                }
+            }
+        }
+        "save_pw" => {
+            if !app.autofill {
+                return;
+            }
+            if let Some(id) = page_tab(app, source) {
+                let username = v.get("username").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let password = v.get("password").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if password.is_empty() {
+                    return;
+                }
+                let Some(url) = app.tab(id).map(|t| t.url.clone()) else { return };
+                let host = passwords::normalize_host(&url);
+                if host.is_empty() {
+                    return;
+                }
+                if app.vault.add_or_update(Credential { host, username, password }) {
+                    app.save_vault();
+                }
+            }
+        }
+        "set_search" => {
+            let engine = match v.get("engine").and_then(|x| x.as_str()) {
+                Some("google") => SearchEngine::Google,
+                Some("yandex") => SearchEngine::Yandex,
+                _ => app.search,
+            };
+            if engine != app.search {
+                app.search = engine;
+                app.save_session();
+                app.push_state();
+                if let Some(id) = settings_tab(app, source) {
+                    app.reply_settings(id);
+                }
+            }
+        }
+        "devtools" => {
+            if let Some(tab) = app.tabs.get(app.active) {
+                tab.webview.open_devtools();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_user_event(app: &mut App, ev: UserEvent) {
+    match ev {
+        UserEvent::ChromeIpc(msg) => {
+            if let Ok(v) = serde_json::from_str::<Value>(&msg) {
+                handle_cmd(app, &v, CmdSource::Chrome);
+            }
+        }
+        UserEvent::ContentIpc(id, msg) => {
+            if let Ok(v) = serde_json::from_str::<Value>(&msg) {
+                handle_cmd(app, &v, CmdSource::Tab(id));
+            }
+        }
+        UserEvent::Title(id, title) => {
+            if let Some(tab) = app.tab_mut(id) {
+                tab.title = title;
+            }
+            app.sync_title();
+            app.push_state();
+        }
+        UserEvent::Load(id, finished, url) => {
+            if let Some(tab) = app.tab_mut(id) {
+                tab.loading = !finished;
+                if finished {
+                    if url.is_empty() || url.starts_with("about:") {
+                        tab.url.clear();
+                        tab.internal = true;
+                    } else {
+                        tab.url = url;
+                        tab.internal = false;
+                    }
+                }
+            }
+            app.push_state();
+            app.sync_title();
+            if finished {
+                app.save_session();
+            }
+        }
+        UserEvent::Nav(id, url) => {
+            if let Some(tab) = app.tab_mut(id) {
+                if url.is_empty() || url.starts_with("about:") {
+                    tab.url.clear();
+                    tab.internal = true;
+                } else {
+                    tab.url = url;
+                    tab.internal = false;
+                }
+            }
+            app.push_state();
+            app.save_session();
+        }
+        UserEvent::NewWindow(url) => {
+            let url = resolve_input(&url, app.search);
+            match url {
+                Some(u) => app.open_tab(TabInit::Url(u), false, true),
+                None => app.open_tab(TabInit::Page(START_PAGE), false, true),
+            }
+        }
+        UserEvent::ChromeReady => {
+            app.chrome_ready = true;
+            app.push_state();
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let start_url = args.get(1).cloned().filter(|a| !a.starts_with("--"));
+
+    let mut el_builder = EventLoopBuilder::<UserEvent>::with_user_event();
+    let event_loop = el_builder.build();
+    let icon = tao::window::Icon::from_rgba(ICON_64_RGBA.to_vec(), 64, 64).ok();
+    let window = WindowBuilder::new()
+        .with_title(DEFAULT_TITLE)
+        .with_window_icon(icon)
+        .with_inner_size(LogicalSize::new(1280.0, 800.0))
+        .with_min_inner_size(LogicalSize::new(720.0, 480.0))
+        .build(&event_loop)
+        .expect("не удалось создать окно");
+    let proxy = event_loop.create_proxy();
+
+    // Один общий WebView2-контекст на все webview: один процесс движка,
+    // общие куки/сессия и меньше памяти, чем отдельное окружение на вкладку.
+    let mut web_context = wry::WebContext::new(Some(webview_data_dir()));
+
+    let p_chrome_ipc = proxy.clone();
+    let p_chrome_ready = proxy.clone();
+    let chrome = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_bounds(make_rect(0.0, 0.0, 1280.0, CHROME_H))
+        .with_html(CHROME_HTML)
+        .with_additional_browser_args(LANG_ARGS)
+        .with_devtools(true)
+        .with_ipc_handler(move |req| {
+            let _ = p_chrome_ipc.send_event(UserEvent::ChromeIpc(req.body().clone()));
+        })
+        .with_on_page_load_handler(move |ev, _url| {
+            if matches!(ev, PageLoadEvent::Finished) {
+                let _ = p_chrome_ready.send_event(UserEvent::ChromeReady);
+            }
+        })
+        .build_as_child(&window)
+        .expect("не удалось создать WebView интерфейса");
+
+    let mut app = App {
+        window,
+        chrome,
+        web_context,
+        proxy,
+        tabs: Vec::new(),
+        active: 0,
+        next_id: 1,
+        chrome_ready: false,
+        search: SearchEngine::default(),
+        autofill: true,
+        vault: Vault::default(),
+    };
+
+    app.vault = passwords::load_vault(&vault_path());
+
+    // Восстановление сессии или стартовая вкладка.
+    let session = if start_url.is_some() { SessionData::default() } else { load_session() };
+    app.search = session.search;
+    app.autofill = session.autofill;
+    if let Some(u) = start_url {
+        let url = resolve_input(&u, app.search).unwrap_or(u);
+        app.open_tab(TabInit::Url(url), false, true);
+    } else if session.tabs.is_empty() {
+        app.open_tab(TabInit::Page(START_PAGE), false, true);
+    } else {
+        for u in session.tabs.into_iter().take(MAX_RESTORE_TABS) {
+            if u.trim().is_empty() {
+                app.open_tab(TabInit::Page(START_PAGE), false, false);
+            } else {
+                app.open_tab(TabInit::Url(u), false, false);
+            }
+        }
+        let idx = session.active.min(app.tabs.len().saturating_sub(1));
+        app.activate(idx);
+    }
+    if args.iter().any(|a| a == "--settings") {
+        app.open_settings_tab();
+    }
+    app.layout();
+    app.sync_title();
+
+    event_loop.run(move |event, _target, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent { event, .. } => match event {
+                WindowEvent::CloseRequested => {
+                    app.save_session();
+                    *control_flow = ControlFlow::Exit;
+                }
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    app.layout();
+                }
+                _ => {}
+            },
+            Event::UserEvent(ev) => handle_user_event(&mut app, ev),
+            Event::LoopDestroyed => app.save_session(),
+            _ => {}
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_urls_and_searches() {
+        assert_eq!(resolve_input("ya.ru", SearchEngine::Yandex).as_deref(), Some("https://ya.ru"));
+        assert_eq!(resolve_input("https://ya.ru/x?q=1", SearchEngine::Yandex).as_deref(), Some("https://ya.ru/x?q=1"));
+        assert_eq!(resolve_input("localhost:3000", SearchEngine::Google).as_deref(), Some("https://localhost:3000"));
+        assert_eq!(resolve_input("127.0.0.1:8080", SearchEngine::Yandex).as_deref(), Some("https://127.0.0.1:8080"));
+        assert_eq!(
+            resolve_input("котята видео", SearchEngine::Yandex).as_deref(),
+            Some("https://yandex.ru/search/?text=%D0%BA%D0%BE%D1%82%D1%8F%D1%82%D0%B0+%D0%B2%D0%B8%D0%B4%D0%B5%D0%BE")
+        );
+        assert_eq!(
+            resolve_input("rust lang", SearchEngine::Google).as_deref(),
+            Some("https://www.google.com/search?q=rust+lang")
+        );
+        assert_eq!(resolve_input("   ", SearchEngine::Yandex), None);
+        assert_eq!(SearchEngine::default(), SearchEngine::Google);
+    }
+}

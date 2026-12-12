@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Настройки</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { min-height: 100%; }
+  body {
+    font-family: "Segoe UI", system-ui, sans-serif;
+    background: #12141a;
+    background-image: radial-gradient(1000px 500px at 50% -10%, #1e2430 0%, #14171f 50%, #101218 100%);
+    color: #e8eaed;
+    padding: 34px 24px 60px;
+  }
+  .wrap { max-width: 720px; margin: 0 auto; }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 26px; }
+  .logo {
+    width: 46px; height: 46px; border-radius: 13px;
+    background: linear-gradient(135deg, #ff7a45, #fb542b 55%, #d63a13);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 24px; color: #fff;
+    box-shadow: 0 8px 24px rgba(251, 84, 43, .3);
+  }
+  h1 { font-size: 22px; font-weight: 600; }
+  .sub { color: #8d939d; font-size: 13px; margin-top: 2px; }
+  .grow { flex: 1; }
+  .done {
+    height: 34px; padding: 0 16px; border-radius: 9px; border: none;
+    background: #fb542b; color: #fff; font: inherit; font-weight: 600;
+    cursor: pointer;
+  }
+  .done:hover { background: #ff6a42; }
+
+  .card {
+    background: #191d24;
+    border: 1px solid #262b34;
+    border-radius: 14px;
+    padding: 20px 22px;
+    margin-bottom: 16px;
+  }
+  .card h2 { font-size: 14px; font-weight: 600; color: #f0f2f4; margin-bottom: 4px; }
+  .card .hint { color: #868d97; font-size: 12px; line-height: 1.5; margin-bottom: 14px; }
+  .row { display: flex; align-items: center; gap: 12px; }
+  .row + .row { margin-top: 14px; }
+  .row .label { flex: 1; font-size: 13px; color: #cfd4da; }
+  .row .label small { display: block; color: #7d848e; font-size: 11px; margin-top: 2px; }
+
+  .seg { display: inline-flex; background: #101319; border: 1px solid #2a2f39; border-radius: 9px; padding: 3px; }
+  .seg button {
+    border: none; background: transparent; color: #9aa1aa;
+    font: inherit; font-size: 13px; padding: 6px 16px; border-radius: 7px; cursor: pointer;
+  }
+  .seg button.on { background: #2c313b; color: #fff; }
+
+  .switch {
+    width: 42px; height: 24px; border-radius: 12px; background: #333943;
+    position: relative; cursor: pointer; border: none; flex: 0 0 auto;
+    transition: background .15s;
+  }
+  .switch::after {
+    content: ""; position: absolute; top: 3px; left: 3px;
+    width: 18px; height: 18px; border-radius: 50%;
+    background: #cfd4da; transition: transform .15s;
+  }
+  .switch.on { background: #fb542b; }
+  .switch.on::after { transform: translateX(18px); background: #fff; }
+
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 6px;
+    background: #262c37; color: #b9c0c9; font-size: 12px; font-weight: 600;
+  }
+
+  .imports { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+  .imp {
+    height: 34px; padding: 0 12px; border-radius: 8px;
+    background: #232831; border: 1px solid #2c313c; color: #dfe3e8;
+    font: inherit; font-size: 12px; cursor: pointer; text-align: left;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .imp:hover:not(:disabled) { background: #2b313c; border-color: #3a4150; }
+  .imp:disabled { opacity: .45; cursor: default; }
+
+  .csvbtn {
+    height: 34px; padding: 0 14px; border-radius: 8px;
+    background: #232831; border: 1px solid #2c313c; color: #dfe3e8;
+    font: inherit; font-size: 12px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .csvbtn:hover { background: #2b313c; border-color: #3a4150; }
+  .visually-hidden {
+    position: absolute; width: 1px; height: 1px;
+    opacity: 0; overflow: hidden; margin: -1px; padding: 0; border: 0;
+  }
+  .pastebox { margin-top: 14px; }
+  .pastebox summary {
+    cursor: pointer; color: #9aa1aa; font-size: 12px; user-select: none;
+  }
+  .pastebox summary:hover { color: #cfd4da; }
+  #pastetext {
+    width: 100%; min-height: 96px; margin-top: 10px;
+    background: #101319; border: 1px solid #2a2f39; border-radius: 8px;
+    color: #e8eaed; font: 12px/1.45 Consolas, monospace;
+    padding: 10px; resize: vertical; outline: none;
+  }
+  #pastetext:focus { border-color: rgba(251, 84, 43, .6); }
+  #pastebtn { margin-top: 8px; }
+  .danger {
+    height: 34px; padding: 0 14px; border-radius: 8px;
+    background: transparent; border: 1px solid #5a2e28; color: #f08579;
+    font: inherit; font-size: 12px; cursor: pointer;
+  }
+  .danger:hover { background: #2a1a17; }
+
+  #status {
+    margin-top: 14px; font-size: 12px; color: #9fd08f; min-height: 16px;
+    opacity: 0; transition: opacity .2s; line-height: 1.4;
+  }
+  #status.show { opacity: 1; }
+  #status.err { color: #f08579; }
+
+  #vsearch, .addrow input {
+    height: 32px; background: #101319; border: 1px solid #2a2f39; border-radius: 7px;
+    color: #e8eaed; padding: 0 10px; font: inherit; font-size: 12px; outline: none;
+  }
+  #vsearch { width: 100%; margin-bottom: 10px; }
+  #vsearch:focus, .addrow input:focus { border-color: rgba(251, 84, 43, .6); }
+  .vaultlist { display: flex; flex-direction: column; gap: 6px; max-height: 300px; overflow: auto; }
+  .vrow {
+    display: grid; grid-template-columns: 1.1fr 1fr 1.2fr auto auto auto;
+    gap: 8px; align-items: center;
+    background: #151920; border: 1px solid #232833; border-radius: 8px;
+    padding: 7px 10px; font-size: 12px;
+  }
+  .vhost { color: #e8eaed; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .vuser { color: #9aa1aa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .vpass {
+    font-family: Consolas, monospace; color: #8d939d;
+    max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .vbtn {
+    background: #232831; border: 1px solid #2c313c; color: #cfd4da;
+    border-radius: 7px; padding: 4px 9px; font-size: 11px; cursor: pointer;
+    white-space: nowrap;
+  }
+  .vbtn:hover { background: #2b313c; }
+  .vdel { color: #f08579; border-color: #5a2e28; }
+  .vdel:hover { background: #2a1a17; }
+  .empty { color: #7d848e; font-size: 12px; padding: 8px 0; }
+  .addrow { display: grid; grid-template-columns: 1fr 1fr 1fr auto; gap: 8px; margin-top: 10px; }
+
+  .about { color: #7d848e; font-size: 12px; line-height: 1.6; }
+  .about b { color: #b9c0c9; font-weight: 600; }
+  kbd {
+    background: #232831; border: 1px solid #323945; border-radius: 5px;
+    padding: 1px 6px; font-size: 11px; color: #cfd4da;
+  }
+
+  /* Тёмная полоса прокрутки */
+  ::-webkit-scrollbar { width: 10px; }
+  ::-webkit-scrollbar-thumb { background: #2c313b; border-radius: 5px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">R</div>
+    <div>
+      <h1>Настройки</h1>
+      <div class="sub" id="version">Rust Browser</div>
+    </div>
+    <div class="grow"></div>
+    <button class="done" id="close">Готово</button>
+  </header>
+
+  <div class="card">
+    <h2>Поисковик</h2>
+    <div class="hint">Что делать с запросом, который не похож на адрес сайта.</div>
+    <div class="row">
+      <div class="label">Поисковая система</div>
+      <div class="seg">
+        <button data-engine="google">Google</button>
+        <button data-engine="yandex">Яндекс</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Пароли</h2>
+    <div class="hint">
+      Менеджер хранит пароли только на этом компьютере, зашифрованные средствами Windows
+      (DPAPI, привязка к учётной записи). В интернет ничего не уходит.
+    </div>
+    <div class="row">
+      <div class="label">
+        Автозаполнение и сохранение паролей
+        <small>Кнопка «🔑 Заполнить пароль» на страницах входа; предложение сохранить после отправки формы.</small>
+      </div>
+      <button class="switch" id="autofill"></button>
+    </div>
+    <div class="row">
+      <div class="label">Сохранено паролей</div>
+      <span class="badge" id="vaultcount">0</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Библиотека паролей</h2>
+    <div class="hint">
+      Сохранённые логины. Пароль показывается только по кнопке «Показать» и никуда
+      не отправляется.
+    </div>
+    <input id="vsearch" placeholder="Фильтр: сайт или логин" autocomplete="off">
+    <div class="vaultlist" id="vaultlist"></div>
+    <div class="empty" id="vaultempty" style="display:none">
+      Пока пусто — импортируй пароли ниже или добавь вручную.
+    </div>
+    <details class="pastebox">
+      <summary>Добавить пароль вручную</summary>
+      <div class="addrow">
+        <input id="addhost" placeholder="Сайт (example.com)">
+        <input id="adduser" placeholder="Логин">
+        <input id="addpass" type="password" placeholder="Пароль">
+        <button class="csvbtn" id="addbtn">Добавить</button>
+      </div>
+    </details>
+  </div>
+
+  <div class="card">
+    <h2>Перенести пароли из браузеров</h2>
+    <div class="hint">
+      Chromium-браузеры (Chrome, Edge, Brave, Яндекс) хранят логины в своей базе — браузер
+      попробует прочитать их напрямую. Новые версии Chrome могут защищать пароли
+      App-Bound-шифрованием — тогда используйте экспорт в файл. Поддерживаются
+      <b>CSV и TXT</b>: запятые, табы, точки с запятой или пробелы; с заголовком
+      (name,url,username,password) и без; TXT в формате <b>url username password</b>.
+    </div>
+    <div class="imports" id="browsers"></div>
+    <div class="row" style="margin-top:12px; gap:8px">
+      <label class="csvbtn" for="csvfile">Выбрать файл (CSV/TXT)…</label>
+      <input type="file" id="csvfile" accept=".csv,.txt,.tsv,text/csv,text/plain" class="visually-hidden">
+      <div class="grow"></div>
+      <button class="danger" id="clear">Удалить все пароли</button>
+    </div>
+    <details class="pastebox">
+      <summary>…или вставь содержимое файла текстом / перетащи файл в окно</summary>
+      <textarea id="pastetext" spellcheck="false"
+        placeholder="https://site.ru логин пароль&#10;или name,url,username,password"></textarea>
+      <button class="csvbtn" id="pastebtn">Импортировать текст</button>
+    </details>
+    <div id="status"></div>
+  </div>
+
+  <div class="card">
+    <h2>О браузере</h2>
+    <div class="about">
+      <b>Rust Browser</b> — оболочка на Rust, движок страниц — системный WebView2 (Chromium).<br>
+      Хранилище паролей: <b>%APPDATA%\RustBrowser\vault.bin</b>; сессия: <b>%APPDATA%\RustBrowser\session.json</b>.<br>
+      Горячие клавиши: <kbd>Ctrl+T</kbd> вкладка, <kbd>Ctrl+W</kbd> закрыть, <kbd>Ctrl+L</kbd> адрес,
+      <kbd>Ctrl+Tab</kbd> переключить, <kbd>F5</kbd> обновить, <kbd>F12</kbd> DevTools.
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  function ipc(o) {
+    try { window.ipc.postMessage(JSON.stringify(o)); } catch (e) {}
+  }
+  var S = null;
+  var statusEl = document.getElementById("status");
+  var revealed = {};
+  var pendingCopy = null;
+  var lastSig = "";
+
+  function showStatus(msg, isErr) {
+    statusEl.textContent = msg || "";
+    statusEl.className = "show" + (isErr ? " err" : "");
+  }
+
+  function copyText(text) {
+    function done() { showStatus("Скопировано в буфер обмена"); }
+    function fallback() {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); } catch (e) {}
+      ta.remove();
+      done();
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  function renderVault() {
+    if (!S) return;
+    var list = document.getElementById("vaultlist");
+    var empty = document.getElementById("vaultempty");
+    var q = (document.getElementById("vsearch").value || "").trim().toLowerCase();
+    list.textContent = "";
+    var items = (S.vault || [])
+      .map(function (e, i) { return { e: e, i: i }; })
+      .filter(function (x) {
+        return !q || (x.e.host + " " + x.e.username).toLowerCase().indexOf(q) >= 0;
+      });
+    empty.style.display = items.length ? "none" : "block";
+    items.forEach(function (x) {
+      var row = document.createElement("div");
+      row.className = "vrow";
+
+      var host = document.createElement("div");
+      host.className = "vhost";
+      host.textContent = x.e.host;
+      host.title = x.e.host;
+
+      var user = document.createElement("div");
+      user.className = "vuser";
+      user.textContent = x.e.username || "—";
+      user.title = x.e.username || "";
+
+      var pass = document.createElement("div");
+      pass.className = "vpass";
+      var pw = revealed[x.i];
+      pass.textContent = pw ? pw : "••••••••";
+      pass.title = pw ? "" : "Нажми «Показать»";
+
+      var show = document.createElement("button");
+      show.className = "vbtn";
+      show.textContent = pw ? "Скрыть" : "Показать";
+      show.addEventListener("click", function () {
+        if (revealed[x.i]) { delete revealed[x.i]; renderVault(); }
+        else { ipc({ cmd: "reveal_pw", index: x.i }); }
+      });
+
+      var copy = document.createElement("button");
+      copy.className = "vbtn";
+      copy.textContent = "Копировать";
+      copy.addEventListener("click", function () {
+        if (revealed[x.i]) copyText(revealed[x.i]);
+        else { pendingCopy = x.i; ipc({ cmd: "reveal_pw", index: x.i }); }
+      });
+
+      var del = document.createElement("button");
+      del.className = "vbtn vdel";
+      del.textContent = "Удалить";
+      del.addEventListener("click", function () {
+        if (confirm("Удалить пароль для " + x.e.host + "?")) {
+          ipc({ cmd: "delete_cred", index: x.i });
+        }
+      });
+
+      row.append(host, user, pass, show, copy, del);
+      list.appendChild(row);
+    });
+  }
+
+  function render() {
+    if (!S) return;
+    document.querySelectorAll(".seg button").forEach(function (b) {
+      b.classList.toggle("on", b.dataset.engine === S.search);
+    });
+    document.getElementById("autofill").classList.toggle("on", !!S.autofill);
+    document.getElementById("vaultcount").textContent = String(S.vaultCount || 0);
+    document.getElementById("version").textContent = "Rust Browser " + (S.version || "");
+    var box = document.getElementById("browsers");
+    box.textContent = "";
+    (S.browsers || []).forEach(function (b) {
+      var btn = document.createElement("button");
+      btn.className = "imp";
+      btn.textContent = b.label + (b.found ? "" : " — не найден");
+      btn.disabled = !b.found;
+      btn.title = b.found ? "Импортировать пароли из " + b.label : "Профиль не обнаружен";
+      btn.addEventListener("click", function () {
+        showStatus("Читаю " + b.label + "…");
+        ipc({ cmd: "import_browser", browser: b.key });
+      });
+      box.appendChild(btn);
+    });
+    renderVault();
+  }
+
+  window.__rs = {
+    apply: function (s) {
+      var sig = (s.vault || []).map(function (e) { return e.host + "|" + e.username; }).join("\n");
+      if (sig !== lastSig) {
+        lastSig = sig;
+        revealed = {};
+      }
+      S = s;
+      render();
+    },
+    result: function (r) { showStatus(r && r.message ? r.message : ""); },
+    reveal: function (index, username, password) {
+      revealed[index] = password;
+      if (pendingCopy === index) {
+        pendingCopy = null;
+        copyText(password);
+      }
+      renderVault();
+    }
+  };
+
+  document.querySelectorAll(".seg button").forEach(function (b) {
+    b.addEventListener("click", function () {
+      ipc({ cmd: "set_search", engine: b.dataset.engine });
+    });
+  });
+
+  document.getElementById("autofill").addEventListener("click", function () {
+    if (!S) return;
+    ipc({ cmd: "set_autofill", on: !S.autofill });
+  });
+
+  document.getElementById("vsearch").addEventListener("input", renderVault);
+
+  document.getElementById("addbtn").addEventListener("click", function () {
+    var host = document.getElementById("addhost").value.trim();
+    var user = document.getElementById("adduser").value.trim();
+    var pass = document.getElementById("addpass").value;
+    if (!host || !pass) {
+      showStatus("Нужен сайт и пароль", true);
+      return;
+    }
+    ipc({ cmd: "add_cred", host: host, username: user, password: pass });
+    document.getElementById("addpass").value = "";
+  });
+
+  document.getElementById("csvfile").addEventListener("change", function (e) {
+    var f = e.target.files && e.target.files[0];
+    if (!f) return;
+    showStatus("Читаю " + f.name + "…");
+    var reader = new FileReader();
+    reader.onload = function () {
+      ipc({ cmd: "import_csv", csv: String(reader.result || "") });
+      e.target.value = "";
+    };
+    reader.readAsText(f);
+  });
+
+  document.getElementById("pastebtn").addEventListener("click", function () {
+    var t = document.getElementById("pastetext").value || "";
+    if (!t.trim()) {
+      showStatus("Пусто — вставь строки с URL и паролем", true);
+      return;
+    }
+    showStatus("Импортирую текст…");
+    ipc({ cmd: "import_csv", csv: t });
+  });
+
+  // Перетаскивание файла в окно — не зависит от системного диалога выбора
+  function importDropped(file) {
+    if (!file) return;
+    if (!/\.(csv|txt|tsv)$/i.test(file.name)) {
+      showStatus("Нужен файл .csv, .txt или .tsv", true);
+      return;
+    }
+    showStatus("Читаю " + file.name + "…");
+    var reader = new FileReader();
+    reader.onload = function () {
+      ipc({ cmd: "import_csv", csv: String(reader.result || "") });
+    };
+    reader.readAsText(file);
+  }
+  document.addEventListener("dragover", function (e) {
+    e.preventDefault();
+  });
+  document.addEventListener("drop", function (e) {
+    e.preventDefault();
+    var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    importDropped(f);
+  });
+
+  document.getElementById("clear").addEventListener("click", function () {
+    if (confirm("Удалить все сохранённые пароли? Действие необратимо.")) {
+      ipc({ cmd: "clear_vault" });
+    }
+  });
+
+  document.getElementById("close").addEventListener("click", function () {
+    ipc({ cmd: "close_settings" });
+  });
+
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") ipc({ cmd: "close_settings" });
+  });
+
+  ipc({ cmd: "get_settings" });
+})();
+</script>
+</body>
+</html>

@@ -21,7 +21,7 @@ const MAX_RESTORE_TABS: usize = 10;
 const DEFAULT_TITLE: &str = "Rust Browser";
 // Принудительный русский язык движка (иначе сайты вроде Roblox могут
 // отдать арабский/другой язык по своей гео-логике).
-const LANG_ARGS: &str = "--lang=ru-RU --accept-lang=ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7";
+const LANG_ARGS: &str = "--lang=ru-RU --accept-lang=ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7 --enable-low-end-device-mode";
 
 const CHROME_HTML: &str = include_str!("../ui/chrome.html");
 const START_PAGE: &str = include_str!("../ui/start.html");
@@ -96,8 +96,12 @@ const CONTENT_INIT_JS: &str = r#"
 
   // Маленький «ключик» у поля пароля — постоянная подсказка автозаполнения.
   function renderChip() {
+    if (!creds.length) {
+      if (chip) chip.style.display = 'none';
+      return;
+    }
     var pws = fields();
-    if (!creds.length || !pws.length) {
+    if (!pws.length) {
       if (chip) chip.style.display = 'none';
       return;
     }
@@ -173,9 +177,15 @@ const CONTENT_INIT_JS: &str = r#"
     return pill;
   }
   function renderPill() {
+    if (!creds.length) {
+      if (pill) pill.style.display = 'none';
+      if (chip) chip.style.display = 'none';
+      hideFieldMenu();
+      return;
+    }
     renderChip();
     var p = ensurePill();
-    if (!creds.length || !fields().length) { p.style.display = 'none'; hideMenu(); return; }
+    if (!fields().length) { p.style.display = 'none'; hideMenu(); return; }
     p.style.display = 'flex';
     p.textContent = '';
     var k = document.createElement('span');
@@ -260,7 +270,7 @@ const CONTENT_INIT_JS: &str = r#"
     if (!document.documentElement) return;
     new MutationObserver(function () {
       clearTimeout(moTimer);
-      moTimer = setTimeout(renderPill, 400);
+      moTimer = setTimeout(renderPill, 800);
     }).observe(document.documentElement, { childList: true, subtree: true });
 
     // Фокус/клик в поле пароля → список сохранённых логинов рядом с полем.
@@ -301,18 +311,22 @@ enum UserEvent {
     Nav(u64, String),
     NewWindow(String),
     ChromeReady,
+    Tick,
 }
 
 struct Tab {
     id: u64,
-    webview: WebView,
+    webview: Option<WebView>,
+    init: TabInit,
     title: String,
     url: String,
     loading: bool,
     internal: bool,
     settings: bool,
+    last_active: std::time::Instant,
 }
 
+#[derive(Clone)]
 enum TabInit {
     Url(String),
     Page(&'static str),
@@ -329,6 +343,7 @@ struct App {
     chrome_ready: bool,
     search: SearchEngine,
     autofill: bool,
+    memory_saver: bool,
     vault: Vault,
 }
 
@@ -385,6 +400,8 @@ struct SessionData {
     search: SearchEngine,
     #[serde(default = "default_true")]
     autofill: bool,
+    #[serde(default = "default_true")]
+    memory_saver: bool,
 }
 
 fn default_true() -> bool {
@@ -479,7 +496,9 @@ impl App {
         let _ = self.chrome.set_bounds(make_rect(0.0, 0.0, w, CHROME_H));
         let content_h = (h - CHROME_H).max(1.0);
         for tab in &self.tabs {
-            let _ = tab.webview.set_bounds(make_rect(0.0, CHROME_H, w, content_h));
+            if let Some(wv) = &tab.webview {
+                let _ = wv.set_bounds(make_rect(0.0, CHROME_H, w, content_h));
+            }
         }
     }
 
@@ -491,15 +510,7 @@ impl App {
         self.tabs.iter().find(|t| t.id == id)
     }
 
-    fn open_tab(&mut self, init: TabInit, settings: bool, activate: bool) {
-        let id = self.next_id;
-        self.next_id += 1;
-        let internal = matches!(&init, TabInit::Page(_));
-        let initial_url = match &init {
-            TabInit::Url(u) => u.clone(),
-            TabInit::Page(_) => String::new(),
-        };
-
+    fn build_webview(&mut self, id: u64, init: &TabInit) -> Option<WebView> {
         let p_ipc = self.proxy.clone();
         let p_title = self.proxy.clone();
         let p_load = self.proxy.clone();
@@ -532,27 +543,43 @@ impl App {
             });
 
         builder = match init {
-            TabInit::Url(u) => builder.with_url(u),
-            TabInit::Page(html) => builder.with_html(html),
+            TabInit::Url(u) => builder.with_url(u.clone()),
+            TabInit::Page(html) => builder.with_html(*html),
         };
 
-        let webview = match builder.build_as_child(&self.window) {
-            Ok(wv) => wv,
+        match builder.build_as_child(&self.window) {
+            Ok(wv) => {
+                let _ = wv.set_visible(false);
+                Some(wv)
+            }
             Err(e) => {
                 eprintln!("[rust-browser] не удалось создать WebView: {e}");
-                return;
+                debug_log(&format!("create webview failed: {e}"));
+                None
             }
+        }
+    }
+
+    fn open_tab(&mut self, init: TabInit, settings: bool, activate: bool) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let internal = matches!(&init, TabInit::Page(_));
+        let initial_url = match &init {
+            TabInit::Url(u) => u.clone(),
+            TabInit::Page(_) => String::new(),
         };
-        let _ = webview.set_visible(false);
+        let webview = self.build_webview(id, &init);
 
         self.tabs.push(Tab {
             id,
             webview,
+            init,
             title: if internal { "Новая вкладка".to_string() } else { String::new() },
             url: initial_url,
             loading: internal,
             internal,
             settings,
+            last_active: std::time::Instant::now(),
         });
         let idx = self.tabs.len() - 1;
         if activate {
@@ -590,6 +617,7 @@ impl App {
         json!({
             "search": self.search.label(),
             "autofill": self.autofill,
+            "memorySaver": self.memory_saver,
             "vaultCount": self.vault.count(),
             "vault": vault,
             "browsers": browsers,
@@ -598,20 +626,20 @@ impl App {
     }
 
     fn reply_settings(&self, tab_id: u64) {
-        if let Some(t) = self.tab(tab_id) {
+        if let Some(wv) = self.tab(tab_id).and_then(|t| t.webview.as_ref()) {
             let payload = self.settings_snapshot();
             let js = format!("window.__rs && window.__rs.apply({payload});");
-            let _ = t.webview.evaluate_script(&js);
+            let _ = wv.evaluate_script(&js);
         }
     }
 
     fn reply_settings_result(&self, tab_id: u64, message: &str) {
-        if let Some(t) = self.tab(tab_id) {
+        if let Some(wv) = self.tab(tab_id).and_then(|t| t.webview.as_ref()) {
             let js = format!(
                 "window.__rs && window.__rs.result({});",
                 json!({ "message": message })
             );
-            let _ = t.webview.evaluate_script(&js);
+            let _ = wv.evaluate_script(&js);
         }
     }
 
@@ -624,16 +652,64 @@ impl App {
             return;
         }
         self.active = idx;
+        // «Спящая» вкладка: пересоздаём webview при возврате.
+        if self.tabs[idx].webview.is_none() {
+            let id = self.tabs[idx].id;
+            let init = self.tabs[idx].init.clone();
+            debug_log(&format!("memory_saver: restore tab {id}"));
+            let wv = self.build_webview(id, &init);
+            self.tabs[idx].webview = wv;
+        }
         for (i, tab) in self.tabs.iter().enumerate() {
-            let _ = tab.webview.set_visible(i == idx);
+            if let Some(wv) = &tab.webview {
+                let _ = wv.set_visible(i == idx);
+            }
         }
-        if let Some(tab) = self.tabs.get(idx) {
-            let _ = tab.webview.focus();
+        if let Some(wv) = self.tabs.get(idx).and_then(|t| t.webview.as_ref()) {
+            let _ = wv.focus();
         }
+        self.tabs[idx].last_active = std::time::Instant::now();
         self.layout();
         self.push_state();
         self.sync_title();
         self.save_session();
+    }
+
+    /// Периодическая оптимизация памяти: выгружает webview давно неактивных вкладок.
+    fn on_tick(&mut self) {
+        if !self.memory_saver || self.tabs.len() < 2 {
+            return;
+        }
+        let idle = std::env::var("RB_TAB_IDLE_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(std::time::Duration::from_secs)
+            .unwrap_or_else(|| std::time::Duration::from_secs(600));
+        let now = std::time::Instant::now();
+        let active = self.active;
+        let mut discarded = 0usize;
+        for i in 0..self.tabs.len() {
+            if i == active {
+                continue;
+            }
+            let tab = &mut self.tabs[i];
+            if tab.settings || tab.loading || tab.webview.is_none() {
+                continue;
+            }
+            if now.duration_since(tab.last_active) < idle {
+                continue;
+            }
+            if let Some(wv) = tab.webview.take() {
+                let _ = wv.set_visible(false);
+                tab.loading = false;
+                drop(wv);
+                discarded += 1;
+            }
+        }
+        if discarded > 0 {
+            debug_log(&format!("memory_saver: discarded {discarded} tab(s)"));
+            self.push_state();
+        }
     }
 
     fn close_tab(&mut self, id: Option<u64>) {
@@ -643,7 +719,9 @@ impl App {
         };
         let Some(idx) = idx else { return };
         let tab = self.tabs.remove(idx);
-        let _ = tab.webview.set_visible(false);
+        if let Some(wv) = &tab.webview {
+            let _ = wv.set_visible(false);
+        }
         drop(tab);
         if self.tabs.is_empty() {
             self.open_tab(TabInit::Page(START_PAGE), false, true);
@@ -662,25 +740,29 @@ impl App {
             tab.internal = false;
             tab.url = url.to_string();
             tab.loading = true;
-            let _ = tab.webview.load_url(url);
+            if let Some(wv) = &tab.webview {
+                let _ = wv.load_url(url);
+            }
         }
         self.push_state();
         self.save_session();
     }
 
     fn eval_active(&self, js: &str) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            let _ = tab.webview.evaluate_script(js);
+        if let Some(wv) = self.tabs.get(self.active).and_then(|t| t.webview.as_ref()) {
+            let _ = wv.evaluate_script(js);
         }
     }
 
     fn reload_active(&mut self) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.loading = true;
-            if tab.internal {
-                let _ = tab.webview.load_html(START_PAGE);
-            } else {
-                let _ = tab.webview.reload();
+            if let Some(wv) = &tab.webview {
+                if tab.internal {
+                    let _ = wv.load_html(START_PAGE);
+                } else {
+                    let _ = wv.reload();
+                }
             }
         }
         self.push_state();
@@ -692,7 +774,9 @@ impl App {
             tab.url.clear();
             tab.title = "Новая вкладка".to_string();
             tab.loading = true;
-            let _ = tab.webview.load_html(START_PAGE);
+            if let Some(wv) = &tab.webview {
+                let _ = wv.load_html(START_PAGE);
+            }
         }
         self.push_state();
         self.sync_title();
@@ -722,6 +806,7 @@ impl App {
             active: self.active,
             search: self.search,
             autofill: self.autofill,
+            memory_saver: self.memory_saver,
         };
         if let Ok(s) = serde_json::to_string(&data) {
             let _ = std::fs::write(session_path(), s);
@@ -745,13 +830,14 @@ impl App {
             })
             .collect();
         let active = self.tabs.get(self.active);
+        let active_wv = active.and_then(|t| t.webview.as_ref());
         let payload = json!({
             "tabs": tabs,
             "active": self.active,
             "url": active.map(|t| t.url.clone()).unwrap_or_default(),
             "loading": active.map(|t| t.loading).unwrap_or(false),
-            "canBack": active.map(|t| t.webview.can_go_back().unwrap_or(false)).unwrap_or(false),
-            "canForward": active.map(|t| t.webview.can_go_forward().unwrap_or(false)).unwrap_or(false),
+            "canBack": active_wv.map(|w| w.can_go_back().unwrap_or(false)).unwrap_or(false),
+            "canForward": active_wv.map(|w| w.can_go_forward().unwrap_or(false)).unwrap_or(false),
             "search": self.search.label(),
         });
         let js = format!("window.__rb && window.__rb.apply({payload});");
@@ -836,6 +922,19 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
                 app.reply_settings_result(id, msg);
             }
         }
+        "set_memory_saver" => {
+            if let Some(id) = settings_tab(app, source) {
+                app.memory_saver = v.get("on").and_then(|x| x.as_bool()).unwrap_or(app.memory_saver);
+                app.save_session();
+                app.reply_settings(id);
+                let msg = if app.memory_saver {
+                    "Экономия памяти включена"
+                } else {
+                    "Экономия памяти выключена"
+                };
+                app.reply_settings_result(id, msg);
+            }
+        }
         "import_browser" => {
             if let Some(id) = settings_tab(app, source) {
                 let key = v.get("browser").and_then(|x| x.as_str()).unwrap_or("");
@@ -905,8 +1004,8 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
                     let pw = serde_json::to_string(&entry.password).unwrap_or_default();
                     let user = serde_json::to_string(&entry.username).unwrap_or_default();
                     let js = format!("window.__rs && window.__rs.reveal({index}, {user}, {pw});");
-                    if let Some(t) = app.tab(id) {
-                        let _ = t.webview.evaluate_script(&js);
+                    if let Some(wv) = app.tab(id).and_then(|t| t.webview.as_ref()) {
+                        let _ = wv.evaluate_script(&js);
                     }
                 }
             }
@@ -957,9 +1056,9 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
                     .enumerate()
                     .map(|(i, c)| json!({ "u": c.username, "i": i }))
                     .collect();
-                if let Some(t) = app.tab(id) {
+                if let Some(wv) = app.tab(id).and_then(|t| t.webview.as_ref()) {
                     let js = format!("window.__rbPw && window.__rbPw.show({});", Value::Array(list));
-                    let _ = t.webview.evaluate_script(&js);
+                    let _ = wv.evaluate_script(&js);
                 }
             }
         }
@@ -970,11 +1069,11 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
                 let creds = app.vault.for_host(&url);
                 debug_log(&format!("fill_pw tab={id} index={index} found={}", creds.get(index).is_some()));
                 if let Some(c) = creds.get(index) {
-                    if let Some(t) = app.tab(id) {
+                    if let Some(wv) = app.tab(id).and_then(|t| t.webview.as_ref()) {
                         let u = serde_json::to_string(&c.username).unwrap_or_default();
                         let p = serde_json::to_string(&c.password).unwrap_or_default();
                         let js = format!("window.__rbPw && window.__rbPw.fill({u}, {p});");
-                        let _ = t.webview.evaluate_script(&js);
+                        let _ = wv.evaluate_script(&js);
                     }
                 }
             }
@@ -1015,8 +1114,8 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
             }
         }
         "devtools" => {
-            if let Some(tab) = app.tabs.get(app.active) {
-                tab.webview.open_devtools();
+            if let Some(wv) = app.tabs.get(app.active).and_then(|t| t.webview.as_ref()) {
+                wv.open_devtools();
             }
         }
         _ => {}
@@ -1085,6 +1184,7 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
             app.chrome_ready = true;
             app.push_state();
         }
+        UserEvent::Tick => app.on_tick(),
     }
 }
 
@@ -1137,6 +1237,7 @@ fn main() {
         chrome_ready: false,
         search: SearchEngine::default(),
         autofill: true,
+        memory_saver: true,
         vault: Vault::default(),
     };
 
@@ -1146,6 +1247,7 @@ fn main() {
     let session = if start_url.is_some() { SessionData::default() } else { load_session() };
     app.search = session.search;
     app.autofill = session.autofill;
+    app.memory_saver = session.memory_saver;
     if let Some(u) = start_url {
         let url = resolve_input(&u, app.search).unwrap_or(u);
         app.open_tab(TabInit::Url(url), false, true);
@@ -1167,6 +1269,17 @@ fn main() {
     }
     app.layout();
     app.sync_title();
+
+    // Раз в минуту проверяем, не пора ли выгрузить давно неактивные вкладки.
+    {
+        let tick_proxy = app.proxy.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            if tick_proxy.send_event(UserEvent::Tick).is_err() {
+                break;
+            }
+        });
+    }
 
     event_loop.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::Wait;

@@ -228,6 +228,18 @@
   </div>
 
   <div class="card">
+    <h2>Производительность</h2>
+    <div class="hint">
+      «Спящие вкладки»: вкладки, которые не открывали 10 минут, выгружаются из памяти.
+      При возврате вкладка перезагрузится; активная вкладка не выгружается.
+    </div>
+    <div class="row">
+      <div class="label">Экономия памяти (выгружать неактивные вкладки)</div>
+      <button class="switch" id="memsaver"></button>
+    </div>
+  </div>
+
+  <div class="card">
     <h2>Перенести пароли из браузеров</h2>
     <div class="hint">
       Chromium-браузеры (Chrome, Edge, Brave, Яндекс) хранят логины в своей базе — браузер
@@ -368,6 +380,7 @@
       b.classList.toggle("on", b.dataset.engine === S.search);
     });
     document.getElementById("autofill").classList.toggle("on", !!S.autofill);
+    document.getElementById("memsaver").classList.toggle("on", !!S.memorySaver);
     document.getElementById("vaultcount").textContent = String(S.vaultCount || 0);
     document.getElementById("version").textContent = "Rust Browser " + (S.version || "");
     var box = document.getElementById("browsers");
@@ -417,6 +430,11 @@
   document.getElementById("autofill").addEventListener("click", function () {
     if (!S) return;
     ipc({ cmd: "set_autofill", on: !S.autofill });
+  });
+
+  document.getElementById("memsaver").addEventListener("click", function () {
+    if (!S) return;
+    ipc({ cmd: "set_memory_saver", on: !S.memorySaver });
   });
 
   document.getElementById("vsearch").addEventListener("input", renderVault);

@@ -312,6 +312,20 @@ enum UserEvent {
     NewWindow(String),
     ChromeReady,
     Tick,
+    ExternalOpen(String),
+}
+
+fn instance_addr() -> std::net::SocketAddr {
+    use std::hash::{Hash, Hasher};
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    user.hash(&mut h);
+    std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+        .hash(&mut h);
+    let port = 39100u16 + (h.finish() % 1800) as u16;
+    std::net::SocketAddr::from(([127, 0, 0, 1], port))
 }
 
 struct Tab {
@@ -346,6 +360,22 @@ struct App {
     autofill: bool,
     memory_saver: bool,
     vault: Vault,
+}
+
+fn forward_to_running(addr: &std::net::SocketAddr, url: Option<&str>) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(addr, std::time::Duration::from_millis(600)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(700)));
+    if s.write_all(url.unwrap_or("").as_bytes()).is_err() {
+        return false;
+    }
+    let _ = s.flush();
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let mut resp = [0u8; 16];
+    let n = s.read(&mut resp).unwrap_or(0);
+    String::from_utf8_lossy(&resp[..n]).contains("RBOK")
 }
 
 fn make_rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
@@ -1351,12 +1381,45 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
             app.push_state();
         }
         UserEvent::Tick => app.on_tick(),
+        UserEvent::ExternalOpen(url) => {
+            debug_log(&format!("external open: {url:?}"));
+            if !url.is_empty() {
+                if let Some(u) = resolve_input(&url, app.search) {
+                    app.open_tab(TabInit::Url(u), false, true);
+                }
+            }
+            let _ = app.window.set_visible(true);
+            app.window.set_minimized(false);
+            app.window.set_focus();
+            if url.is_empty() {
+                app.activate(app.active);
+            }
+        }
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let start_url = args.get(1).cloned().filter(|a| !a.starts_with("--"));
+
+    // Один экземпляр: если порт уже занят нашим процессом — передаём ему URL и выходим.
+    let addr = instance_addr();
+    debug_log(&format!("instance: bind attempt {addr}"));
+    let listener = match std::net::TcpListener::bind(addr) {
+        Ok(l) => {
+            debug_log("instance: primary");
+            Some(l)
+        }
+        Err(e) => {
+            debug_log(&format!("instance: bind failed ({e}), trying forward"));
+            if forward_to_running(&addr, start_url.as_deref()) {
+                debug_log("instance: forwarded to running, exit");
+                std::process::exit(0);
+            }
+            debug_log("instance: no running instance (or foreign port), continue");
+            None
+        }
+    };
 
     let mut el_builder = EventLoopBuilder::<UserEvent>::with_user_event();
     let event_loop = el_builder.build();
@@ -1369,6 +1432,23 @@ fn main() {
         .build(&event_loop)
         .expect("не удалось создать окно");
     let proxy = event_loop.create_proxy();
+
+    // Приёмник запросов от повторных запусков (URL / «покажи окно»).
+    if let Some(listener) = listener {
+        let proxy = proxy.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = String::new();
+                let _ = std::io::Read::take(&mut s, 8192).read_to_string(&mut buf);
+                let _ = s.write_all(b"RBOK\n");
+                let _ = s.flush();
+                let _ = proxy.send_event(UserEvent::ExternalOpen(buf.trim().to_string()));
+            }
+        });
+    }
 
     // Один общий WebView2-контекст на все webview: один процесс движка,
     // общие куки/сессия и меньше памяти, чем отдельное окружение на вкладку.

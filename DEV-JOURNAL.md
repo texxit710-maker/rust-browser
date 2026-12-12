@@ -122,6 +122,19 @@
   ya.ru (creds_info tab=5), лог external open; запуск ярлыка с рабочего стола — тоже 1 процесс.
 - Ярлык для пользователя: C:\Users\Tix\Desktop\Rust Browser.lnk → dist\RustBrowser.exe.
 
+## 2026-12-12 — v0.7.0 (расширения)
+- WebView2 поддерживает расширения (Runtime 159): включены через wry
+  `with_browser_extensions_enabled(true)` + `with_extensions_path(extensions_dir())` на всех
+  webview (одинаковые опции среды). Папка: `%APPDATA%\RustBrowser\extensions\<name>\manifest.json`.
+- Настройки → «Расширения»: путь, список папок (статус manifest.json), «Открыть папку»,
+  «Обновить». Загрузка — при старте браузера.
+- Диагностика: wry молча игнорирует ошибки AddBrowserExtension — проверяли визуально в
+  изолированном профиле: демо-расширение (content.js) показало «RUST EXTENSION OK» на
+  example.com. Preferences счётчик для unpacked-расширений не показателен (0).
+- Пример: `examples/hello-extension` (плашка только на example.com). Демо скопировано в
+  пользовательскую папку расширений для проверки.
+- Ограничение: .crx из Chrome Web Store не устанавливается; нужно распакованное расширение.
+
 ## Проверено живыми запусками
 - ya.ru / поиск Яндекс — грузится, заголовок вкладки обновляется, адресная строка верная.
 - Вкладки: открытие/закрытие/переключение, у каждой своя история (отдельный WebView).

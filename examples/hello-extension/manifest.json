@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Rust Browser Hello",
+  "version": "1.0",
+  "description": "Тестовое расширение: зелёная плашка на example.com.",
+  "host_permissions": ["https://example.com/*", "http://example.com/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://example.com/*", "http://example.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

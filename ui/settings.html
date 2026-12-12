@@ -252,6 +252,24 @@
   </div>
 
   <div class="card">
+    <h2>Расширения</h2>
+    <div class="hint">
+      Поддерживаются распакованные расширения Chromium (папка с manifest.json).
+      Положи папку расширения в каталог ниже и перезапусти браузер.
+      Файлы .crx из Chrome Web Store напрямую не поддерживаются — расширение нужно распаковать.
+    </div>
+    <div class="row">
+      <div class="label">Папка расширений<small id="extpath"></small></div>
+      <button class="csvbtn" id="extopen">Открыть папку</button>
+      <button class="csvbtn" id="extrefresh">Обновить</button>
+    </div>
+    <div id="extlist" class="vaultlist" style="margin-top:12px"></div>
+    <div class="empty" id="extempty" style="display:none">
+      Пока пусто — добавь папку расширения с manifest.json.
+    </div>
+  </div>
+
+  <div class="card">
     <h2>Перенести пароли из браузеров</h2>
     <div class="hint">
       Chromium-браузеры (Chrome, Edge, Brave, Яндекс) хранят логины в своей базе — браузер
@@ -407,11 +425,31 @@
         showStatus("Читаю " + b.label + "…");
         ipc({ cmd: "import_browser", browser: b.key });
       });
-      box.appendChild(btn);
+    box.appendChild(btn);
     });
+
+    document.getElementById("extpath").textContent = S.extensionsPath || "";
+    var extBox = document.getElementById("extlist");
+    extBox.textContent = "";
+    var exts = S.extensions || [];
+    document.getElementById("extempty").style.display = exts.length ? "none" : "block";
+    exts.forEach(function (e) {
+      var row = document.createElement("div");
+      row.className = "vrow";
+      row.style.gridTemplateColumns = "1fr auto";
+      var name = document.createElement("div");
+      name.className = "vhost";
+      name.textContent = e.name;
+      var st = document.createElement("div");
+      st.className = "vuser";
+      st.textContent = e.ok ? "готово" : "нет manifest.json";
+      st.style.color = e.ok ? "#9fd08f" : "#f08579";
+      row.append(name, st);
+      extBox.append(row);
+    });
+
     renderVault();
   }
-
   window.__rs = {
     apply: function (s) {
       var sig = (s.vault || []).map(function (e) { return e.host + "|" + e.username; }).join("\n");
@@ -452,6 +490,14 @@
   document.getElementById("makedefault").addEventListener("click", function () {
     showStatus("Регистрирую Rust Browser…");
     ipc({ cmd: "make_default" });
+  });
+
+  document.getElementById("extopen").addEventListener("click", function () {
+    ipc({ cmd: "open_extensions_dir" });
+  });
+
+  document.getElementById("extrefresh").addEventListener("click", function () {
+    ipc({ cmd: "refresh_extensions" });
   });
 
   document.getElementById("vsearch").addEventListener("input", renderVault);

@@ -378,6 +378,17 @@ fn forward_to_running(addr: &std::net::SocketAddr, url: Option<&str>) -> bool {
     String::from_utf8_lossy(&resp[..n]).contains("RBOK")
 }
 
+fn webview_args() -> String {
+    let mut s = LANG_ARGS.to_string();
+    if let Ok(extra) = std::env::var("RB_EXTRA_ARGS") {
+        if !extra.trim().is_empty() {
+            s.push(' ');
+            s.push_str(extra.trim());
+        }
+    }
+    s
+}
+
 fn make_rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
     Rect {
         position: wry::dpi::LogicalPosition::new(x, y).into(),
@@ -400,6 +411,34 @@ fn session_path() -> PathBuf {
 
 fn vault_path() -> PathBuf {
     data_dir().join("vault.bin")
+}
+
+fn extensions_dir() -> PathBuf {
+    let dir = data_dir().join("extensions");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn extensions_snapshot() -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(extensions_dir()) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let ok = p.join("manifest.json").exists();
+            out.push(json!({ "name": name, "ok": ok }));
+        }
+    }
+    out.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
+    out
 }
 
 fn debug_log(msg: &str) {
@@ -638,7 +677,9 @@ impl App {
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_bounds(make_rect(0.0, CHROME_H, 100.0, 100.0))
             .with_initialization_script(CONTENT_INIT_JS)
-            .with_additional_browser_args(LANG_ARGS)
+            .with_additional_browser_args(webview_args())
+            .with_browser_extensions_enabled(true)
+            .with_extensions_path(extensions_dir())
             .with_clipboard(true)
             .with_devtools(true)
             .with_ipc_handler(move |req| {
@@ -740,6 +781,8 @@ impl App {
             "vaultCount": self.vault.count(),
             "vault": vault,
             "browsers": browsers,
+            "extensions": extensions_snapshot(),
+            "extensionsPath": extensions_dir().to_string_lossy().to_string(),
             "version": env!("CARGO_PKG_VERSION"),
         })
     }
@@ -1074,6 +1117,22 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
                     id,
                     "Rust Browser зарегистрирован. Выбери его в «Веб-браузер» в открывшихся настройках Windows",
                 );
+            }
+        }
+        "open_extensions_dir" => {
+            if let Some(id) = settings_tab(app, source) {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(extensions_dir())
+                    .creation_flags(0x08000000)
+                    .spawn();
+                app.reply_settings_result(id, "Открыл папку расширений. После установки перезапусти браузер");
+            }
+        }
+        "refresh_extensions" => {
+            if let Some(id) = settings_tab(app, source) {
+                app.reply_settings(id);
+                app.reply_settings_result(id, "Список обновлён (загрузка — при следующем запуске)");
             }
         }
         "switch_tab" => {
@@ -1459,7 +1518,9 @@ fn main() {
     let chrome = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_bounds(make_rect(0.0, 0.0, 1280.0, CHROME_H))
         .with_html(CHROME_HTML)
-        .with_additional_browser_args(LANG_ARGS)
+        .with_additional_browser_args(webview_args())
+        .with_browser_extensions_enabled(true)
+        .with_extensions_path(extensions_dir())
         .with_devtools(true)
         .with_ipc_handler(move |req| {
             let _ = p_chrome_ipc.send_event(UserEvent::ChromeIpc(req.body().clone()));

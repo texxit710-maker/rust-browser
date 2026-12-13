@@ -146,6 +146,18 @@
 - Проверено: CLI-установка Dark Reader 4.9.135 в изолированный профиль — CRX скачан,
   разархивирован, manifest на месте; демо hello-extension показывает плашку на example.com.
 
+## 2026-12-13 — диагностика YouTube (не код)
+- Симптом: в Rust Browser YouTube — ERR_CONNECTION_RESET; в Яндекс Браузере «работает».
+- Проверено: TCP до IP открывается, TLS к www.youtube.com таймаутит и в curl — это DPI (SNI).
+- Свежий профиль Яндекс Браузера (temp user-data-dir, без расширений) открыл ту же ошибку —
+  значит, дело не в браузере; в основном профиле Яндекса страница, вероятно, из кэша.
+- Расширения Яндекса проверены: YouTube Fix (правила аватарок) и Bypass Tools Helper
+  (linkvertise/lootlabs) YouTube не проксируют.
+- Попытки WebView2: принудительный QUIC (--enable-quic, --origin-to-force-quic-on),
+  DoH+ECH (--dns-over-https-mode/--enable-features=EncryptedClientHello) — не помогли.
+- Решение: в Zalt запущен автотест, выбрана стратегия ALT (Discord 4/4, YouTube 3/4),
+  Zalt перезапущен — YouTube отдаёт 200 и грузится в Rust Browser. Код браузера не менялся.
+
 ## Проверено живыми запусками
 - ya.ru / поиск Яндекс — грузится, заголовок вкладки обновляется, адресная строка верная.
 - Вкладки: открытие/закрытие/переключение, у каждой своя история (отдельный WebView).

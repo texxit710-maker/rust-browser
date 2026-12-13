@@ -313,6 +313,8 @@ enum UserEvent {
     ChromeReady,
     Tick,
     ExternalOpen(String),
+    InstallDone(u64, String, Result<(), String>),
+    ExitNow,
 }
 
 fn instance_addr() -> std::net::SocketAddr {
@@ -439,6 +441,126 @@ fn extensions_snapshot() -> Vec<Value> {
             .cmp(b["name"].as_str().unwrap_or(""))
     });
     out
+}
+
+const EXTENSION_CATALOG: &[(&str, &str, &str)] = &[
+    (
+        "ddkjiahejlhfcafbddmgiahcphecmpfh",
+        "uBlock Origin Lite",
+        "Блокировщик рекламы (Manifest V3)",
+    ),
+    (
+        "eimadpbcbfnmbkopoojfekhnkhdbieeh",
+        "Dark Reader",
+        "Тёмная тема для любых сайтов",
+    ),
+    (
+        "nngceckbapebfimnlniiiahkandclblb",
+        "Bitwarden",
+        "Менеджер паролей",
+    ),
+    (
+        "mnjggcdmjocbbbhaepdhchncahnbgone",
+        "SponsorBlock",
+        "Пропуск спонсорских вставок на YouTube",
+    ),
+    (
+        "dhdgffkkebhmkfjojejmpbldmpobfkfo",
+        "Tampermonkey",
+        "Пользовательские скрипты",
+    ),
+];
+
+fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir(&p, &target)?;
+        } else {
+            std::fs::copy(&p, &target).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Скачивает CRX с серверов Google и распаковывает его в `dest`.
+fn install_extension_to(id: &str, dest: &std::path::Path) -> Result<PathBuf, String> {
+    use std::io::Read;
+    let url = format!(
+        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=130.0&acceptformat=crx2,crx3&x=id%3D{id}%26uc"
+    );
+    let resp = ureq::get(&url)
+        .timeout(std::time::Duration::from_secs(90))
+        .call()
+        .map_err(|e| format!("скачивание: {e}"))?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("чтение: {e}"))?;
+    if bytes.len() < 16 || &bytes[0..4] != b"Cr24" {
+        return Err("ответ не CRX".into());
+    }
+    let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let zip_start = match ver {
+        3 => 12 + u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize,
+        2 => {
+            let pk = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            let sig = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            16 + pk + sig
+        }
+        _ => return Err(format!("CRX версии {ver} не поддерживается")),
+    };
+    if zip_start >= bytes.len() {
+        return Err("битый CRX".into());
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes[zip_start..]))
+        .map_err(|e| format!("zip: {e}"))?;
+
+    let tmp = std::env::temp_dir().join(format!("rb-ext-install-{id}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("temp: {e}"))?;
+
+    for i in 0..archive.len() {
+        let mut f = archive.by_index(i).map_err(|e| format!("zip entry: {e}"))?;
+        let Some(rel) = f.enclosed_name() else { continue };
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let out = tmp.join(rel);
+        if f.is_dir() {
+            let _ = std::fs::create_dir_all(&out);
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut w = std::fs::File::create(&out).map_err(|e| format!("файл: {e}"))?;
+        std::io::copy(&mut f, &mut w).map_err(|e| format!("запись: {e}"))?;
+    }
+
+    if !tmp.join("manifest.json").exists() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err("в архиве нет manifest.json".into());
+    }
+    let _ = std::fs::remove_dir_all(dest);
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::rename(&tmp, dest).is_err() {
+        copy_dir(&tmp, dest)?;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    Ok(dest.to_path_buf())
+}
+
+fn install_extension_from_store(id: &str) -> Result<PathBuf, String> {
+    install_extension_to(id, &extensions_dir().join(id))
 }
 
 fn debug_log(msg: &str) {
@@ -783,6 +905,15 @@ impl App {
             "browsers": browsers,
             "extensions": extensions_snapshot(),
             "extensionsPath": extensions_dir().to_string_lossy().to_string(),
+            "catalog": EXTENSION_CATALOG
+                .iter()
+                .map(|(id, name, desc)| json!({
+                    "id": id,
+                    "name": name,
+                    "desc": desc,
+                    "installed": extensions_dir().join(id).join("manifest.json").exists(),
+                }))
+                .collect::<Vec<_>>(),
             "version": env!("CARGO_PKG_VERSION"),
         })
     }
@@ -1135,6 +1266,38 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
                 app.reply_settings_result(id, "Список обновлён (загрузка — при следующем запуске)");
             }
         }
+        "install_extension" => {
+            if let Some(tab_id) = settings_tab(app, source) {
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let known = EXTENSION_CATALOG.iter().find(|(cid, _, _)| *cid == id);
+                if let Some((cid, name, _)) = known {
+                    let cid = cid.to_string();
+                    let name = name.to_string();
+                    let proxy = app.proxy.clone();
+                    debug_log(&format!("install extension {cid}"));
+                    std::thread::spawn(move || {
+                        let res = install_extension_from_store(&cid).map(|_| ()).map_err(|e| e);
+                        let _ = proxy.send_event(UserEvent::InstallDone(tab_id, name, res));
+                    });
+                } else {
+                    app.reply_settings_result(tab_id, "Неизвестное расширение");
+                }
+            }
+        }
+        "restart_app" => {
+            if settings_tab(app, source).is_some() {
+                let exe = std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("cmd.exe")
+                    .arg("/c")
+                    .arg(format!("timeout /t 2 /nobreak >nul & start \"\" \"{exe}\""))
+                    .creation_flags(0x08000000)
+                    .spawn();
+                let _ = app.proxy.send_event(UserEvent::ExitNow);
+            }
+        }
         "switch_tab" => {
             let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
             if let Some(idx) = app.tabs.iter().position(|t| t.id == id) {
@@ -1440,6 +1603,18 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
             app.push_state();
         }
         UserEvent::Tick => app.on_tick(),
+        UserEvent::InstallDone(tab_id, name, res) => match res {
+            Ok(()) => {
+                app.reply_settings(tab_id);
+                let msg = format!("«{name}» установлено. Нажми «Перезапустить браузер»");
+                app.reply_settings_result(tab_id, &msg);
+            }
+            Err(e) => {
+                let msg = format!("Не удалось установить «{name}»: {e}");
+                app.reply_settings_result(tab_id, &msg);
+            }
+        },
+        UserEvent::ExitNow => {}
         UserEvent::ExternalOpen(url) => {
             debug_log(&format!("external open: {url:?}"));
             if !url.is_empty() {
@@ -1460,6 +1635,18 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let start_url = args.get(1).cloned().filter(|a| !a.starts_with("--"));
+
+    // Служебный запуск: `RustBrowser.exe --install-ext <id>` — установка из библиотеки.
+    if let Some(pos) = args.iter().position(|a| a == "--install-ext") {
+        let id = args.get(pos + 1).cloned().unwrap_or_default();
+        let res = if id.is_empty() {
+            Err("не указан id расширения".to_string())
+        } else {
+            install_extension_from_store(&id).map(|p| p.display().to_string())
+        };
+        debug_log(&format!("CLI install {id}: {res:?}"));
+        std::process::exit(if res.is_ok() { 0 } else { 1 });
+    }
 
     // Один экземпляр: если порт уже занят нашим процессом — передаём ему URL и выходим.
     let addr = instance_addr();
@@ -1610,6 +1797,10 @@ fn main() {
                 }
                 _ => {}
             },
+            Event::UserEvent(UserEvent::ExitNow) => {
+                app.save_session();
+                *control_flow = ControlFlow::Exit;
+            }
             Event::UserEvent(ev) => handle_user_event(&mut app, ev),
             Event::LoopDestroyed => app.save_session(),
             _ => {}

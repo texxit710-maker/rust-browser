@@ -267,6 +267,14 @@
     <div class="empty" id="extempty" style="display:none">
       Пока пусто — добавь папку расширения с manifest.json.
     </div>
+    <div class="hint" style="margin-top:14px">
+      <b>Библиотека Chrome</b> — установка в один клик: CRX скачивается с серверов Google
+      и распаковывается в папку расширений.
+    </div>
+    <div class="imports" id="extcatalog"></div>
+    <div class="row" style="margin-top:10px">
+      <button class="csvbtn" id="extrestart">Перезапустить браузер</button>
+    </div>
   </div>
 
   <div class="card">
@@ -448,6 +456,21 @@
       extBox.append(row);
     });
 
+    var catBox = document.getElementById("extcatalog");
+    catBox.textContent = "";
+    (S.catalog || []).forEach(function (e) {
+      var btn = document.createElement("button");
+      btn.className = "imp";
+      btn.textContent = e.installed ? "✓ " + e.name : e.name;
+      btn.title = e.desc || "";
+      btn.disabled = !!e.installed;
+      btn.addEventListener("click", function () {
+        showStatus("Скачиваю " + e.name + "…");
+        ipc({ cmd: "install_extension", id: e.id });
+      });
+      catBox.appendChild(btn);
+    });
+
     renderVault();
   }
   window.__rs = {
@@ -498,6 +521,11 @@
 
   document.getElementById("extrefresh").addEventListener("click", function () {
     ipc({ cmd: "refresh_extensions" });
+  });
+
+  document.getElementById("extrestart").addEventListener("click", function () {
+    showStatus("Перезапускаю…");
+    ipc({ cmd: "restart_app" });
   });
 
   document.getElementById("vsearch").addEventListener("input", renderVault);

@@ -135,6 +135,17 @@
   пользовательскую папку расширений для проверки.
 - Ограничение: .crx из Chrome Web Store не устанавливается; нужно распакованное расширение.
 
+## 2026-12-12 — v0.8.0 (библиотека расширений)
+- Встроенный каталог расширений Chrome (5 шт.): uBlock Origin Lite, Dark Reader, Bitwarden,
+  SponsorBlock, Tampermonkey. Установка в один клик: CRX (CRX2/CRX3, парсинг заголовка)
+  скачивается с clients2.google.com, распаковывается в extensions\<id> (zip с защитой от
+  path traversal), проверяется manifest.json.
+- Зависимости: ureq 2 (HTTPS), zip 2. Установка в фоне (thread → UserEvent::InstallDone),
+  затем «Перезапустить браузер» (cmd timeout + start exe, ExitNow → ControlFlow::Exit).
+- Служебный CLI: `RustBrowser.exe --install-ext <id>` (для проверки/автоматизации).
+- Проверено: CLI-установка Dark Reader 4.9.135 в изолированный профиль — CRX скачан,
+  разархивирован, manifest на месте; демо hello-extension показывает плашку на example.com.
+
 ## Проверено живыми запусками
 - ya.ru / поиск Яндекс — грузится, заголовок вкладки обновляется, адресная строка верная.
 - Вкладки: открытие/закрытие/переключение, у каждой своя история (отдельный WebView).

@@ -72,6 +72,9 @@ rust-browser/
 14. ✅ Расширения: папка `%APPDATA%\RustBrowser\extensions`, загрузка распакованных
     Chromium-расширений через WebView2 (wry with_browser_extensions_enabled/with_extensions_path);
     страница управления в настройках (список, открыть папку); проверено демо-расширением.
+15. ✅ Библиотека Chrome: каталог (uBO Lite, Dark Reader, Bitwarden, SponsorBlock, Tampermonkey),
+    установка в один клик из CRX (clients2.google.com), распаковка (zip, CRX2/CRX3),
+    кнопка «Перезапустить браузер»; CLI `--install-ext <id>` для проверки.
 
 ## Замер RAM (12.12.2026, release)
 - Оболочка Rust: ~17–20 МБ.

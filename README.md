@@ -31,7 +31,10 @@
     ничего не уходит в интернет;
   - «Браузер по умолчанию»: регистрация в Windows и переход в «Приложения по умолчанию»;
   - **расширения**: распакованные расширения Chromium из
-    `%APPDATA%\RustBrowser\extensions` (положи папку с `manifest.json`, перезапусти).
+    `%APPDATA%\RustBrowser\extensions` (положи папку с `manifest.json`, перезапусти);
+    встроенная **библиотека Chrome** — установка в один клик (uBlock Origin Lite,
+    Dark Reader, Bitwarden, SponsorBlock, Tampermonkey): CRX скачивается с серверов
+    Google и распаковывается, затем «Перезапустить браузер».
 
 ## Скачать
 

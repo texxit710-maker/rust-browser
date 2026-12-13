@@ -26,6 +26,7 @@ const LANG_ARGS: &str = "--lang=ru-RU --accept-lang=ru-RU,ru;q=0.9,en-US;q=0.8,e
 const CHROME_HTML: &str = include_str!("../ui/chrome.html");
 const START_PAGE: &str = include_str!("../ui/start.html");
 const SETTINGS_PAGE: &str = include_str!("../ui/settings.html");
+const DOWNLOADS_PAGE: &str = include_str!("../ui/downloads.html");
 // 64x64 RGBA, сгенерирован tools/make-icon.ps1 — иконка окна/панели задач.
 const ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
@@ -65,6 +66,17 @@ const CONTENT_INIT_JS: &str = r#"
   try { isTop = window.top === window; } catch (e) { isTop = false; }
   var http = location.protocol === 'http:' || location.protocol === 'https:';
   if (!http || !isTop) return;
+
+  // Полноэкранный режим видео: разворачиваем окно и прячем панель браузера.
+  function fsState() {
+    return !!(document.fullscreenElement || document.webkitFullscreenElement);
+  }
+  document.addEventListener('fullscreenchange', function () {
+    send({ cmd: 'page_fullscreen', on: fsState() });
+  }, true);
+  document.addEventListener('webkitfullscreenchange', function () {
+    send({ cmd: 'page_fullscreen', on: fsState() });
+  }, true);
 
   var css = 'position:fixed;z-index:2147483647;font:12px/1.35 Segoe UI,system-ui,sans-serif;color:#e8eaed;background:#1f232b;border:1px solid #3a4150;border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.45);user-select:none';
   var creds = [];
@@ -314,6 +326,8 @@ enum UserEvent {
     Tick,
     ExternalOpen(String),
     InstallDone(u64, String, Result<(), String>),
+    DownloadStarted(u64, String, String),
+    DownloadDone(u64, String, Option<String>, bool),
     ExitNow,
 }
 
@@ -339,8 +353,18 @@ struct Tab {
     loading: bool,
     internal: bool,
     settings: bool,
+    downloads: bool,
     pinned: bool,
     last_active: std::time::Instant,
+}
+
+#[derive(Clone)]
+struct DownloadItem {
+    name: String,
+    path: String,
+    url: String,
+    done: bool,
+    ok: bool,
 }
 
 #[derive(Clone)]
@@ -361,6 +385,8 @@ struct App {
     search: SearchEngine,
     autofill: bool,
     memory_saver: bool,
+    page_fullscreen: bool,
+    downloads: Vec<DownloadItem>,
     vault: Vault,
 }
 
@@ -413,6 +439,52 @@ fn session_path() -> PathBuf {
 
 fn vault_path() -> PathBuf {
     data_dir().join("vault.bin")
+}
+
+fn downloads_dir() -> String {
+    #[repr(C)]
+    struct Guid {
+        d1: u32,
+        d2: u16,
+        d3: u16,
+        d4: [u8; 8],
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            flags: u32,
+            token: *mut std::ffi::c_void,
+            path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(p: *mut std::ffi::c_void);
+    }
+    const FOLDERID_DOWNLOADS: Guid = Guid {
+        d1: 0x374DE290,
+        d2: 0x123F,
+        d3: 0x4565,
+        d4: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B],
+    };
+    unsafe {
+        let mut p: *mut u16 = std::ptr::null_mut();
+        if SHGetKnownFolderPath(&FOLDERID_DOWNLOADS, 0, std::ptr::null_mut(), &mut p) == 0
+            && !p.is_null()
+        {
+            let mut len = 0usize;
+            while *p.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+            CoTaskMemFree(p as *mut std::ffi::c_void);
+            return s;
+        }
+    }
+    std::env::var("USERPROFILE")
+        .map(|p| format!("{p}\\Downloads"))
+        .unwrap_or_default()
 }
 
 fn extensions_dir() -> PathBuf {
@@ -772,6 +844,16 @@ impl App {
         let size = self.window.inner_size();
         let w = (size.width as f64 / scale).max(1.0);
         let h = (size.height as f64 / scale).max(1.0);
+        if self.page_fullscreen {
+            // Видео на весь экран: панель скрыта, контент занимает всё окно.
+            let _ = self.chrome.set_bounds(make_rect(0.0, 0.0, w, 1.0));
+            for tab in &self.tabs {
+                if let Some(wv) = &tab.webview {
+                    let _ = wv.set_bounds(make_rect(0.0, 0.0, w, h));
+                }
+            }
+            return;
+        }
         let _ = self.chrome.set_bounds(make_rect(0.0, 0.0, w, CHROME_H));
         let content_h = (h - CHROME_H).max(1.0);
         for tab in &self.tabs {
@@ -779,6 +861,22 @@ impl App {
                 let _ = wv.set_bounds(make_rect(0.0, CHROME_H, w, content_h));
             }
         }
+    }
+
+    fn set_page_fullscreen(&mut self, on: bool) {
+        if self.page_fullscreen == on {
+            return;
+        }
+        self.page_fullscreen = on;
+        if on {
+            let _ = self.chrome.set_visible(false);
+            self.window
+                .set_fullscreen(Some(tao::window::Fullscreen::Borderless(None)));
+        } else {
+            self.window.set_fullscreen(None);
+            let _ = self.chrome.set_visible(true);
+        }
+        self.layout();
     }
 
     fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
@@ -795,6 +893,8 @@ impl App {
         let p_load = self.proxy.clone();
         let p_nav = self.proxy.clone();
         let p_new = self.proxy.clone();
+        let p_dl1 = self.proxy.clone();
+        let p_dl2 = self.proxy.clone();
 
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_bounds(make_rect(0.0, CHROME_H, 100.0, 100.0))
@@ -821,6 +921,22 @@ impl App {
             .with_new_window_req_handler(move |url, _features| {
                 let _ = p_new.send_event(UserEvent::NewWindow(url));
                 wry::NewWindowResponse::Deny
+            })
+            .with_download_started_handler(move |url, path| {
+                let _ = p_dl1.send_event(UserEvent::DownloadStarted(
+                    id,
+                    url,
+                    path.display().to_string(),
+                ));
+                true
+            })
+            .with_download_completed_handler(move |url, path, ok| {
+                let _ = p_dl2.send_event(UserEvent::DownloadDone(
+                    id,
+                    url,
+                    path.map(|p| p.display().to_string()),
+                    ok,
+                ));
             });
 
         builder = match init {
@@ -860,6 +976,7 @@ impl App {
             loading: internal,
             internal,
             settings,
+            downloads: false,
             pinned: false,
             last_active: std::time::Instant::now(),
         });
@@ -936,6 +1053,50 @@ impl App {
         }
     }
 
+    fn downloads_snapshot(&self) -> Value {
+        let folder = downloads_dir();
+        let items: Vec<Value> = self
+            .downloads
+            .iter()
+            .rev()
+            .map(|d| {
+                json!({
+                    "name": d.name,
+                    "path": d.path,
+                    "url": d.url,
+                    "done": d.done,
+                    "ok": d.ok,
+                })
+            })
+            .collect();
+        json!({ "downloads": items, "folder": folder })
+    }
+
+    fn reply_downloads(&self, tab_id: u64) {
+        if let Some(wv) = self.tab(tab_id).and_then(|t| t.webview.as_ref()) {
+            let payload = self.downloads_snapshot();
+            let js = format!("window.__dl && window.__dl.apply({payload});");
+            let _ = wv.evaluate_script(&js);
+        }
+    }
+
+    fn open_downloads_tab(&mut self) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.downloads) {
+            self.activate(idx);
+            return;
+        }
+        self.open_tab(TabInit::Page(DOWNLOADS_PAGE), false, true);
+        if let Some(t) = self.tabs.last_mut() {
+            t.downloads = true;
+        }
+    }
+
+    fn notify_downloads(&self) {
+        if let Some(t) = self.tabs.iter().find(|t| t.downloads) {
+            self.reply_downloads(t.id);
+        }
+    }
+
     fn save_vault(&self) {
         let _ = passwords::save_vault(&vault_path(), &self.vault);
     }
@@ -943,6 +1104,9 @@ impl App {
     fn activate(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
+        }
+        if self.page_fullscreen {
+            self.set_page_fullscreen(false);
         }
         self.active = idx;
         // «Спящая» вкладка: пересоздаём webview при возврате.
@@ -1194,6 +1358,13 @@ fn settings_tab(app: &App, source: CmdSource) -> Option<u64> {
 fn page_tab(app: &App, source: CmdSource) -> Option<u64> {
     match source {
         CmdSource::Tab(id) => app.tab(id).filter(|t| !t.internal).map(|t| t.id),
+        CmdSource::Chrome => None,
+    }
+}
+
+fn downloads_tab(app: &App, source: CmdSource) -> Option<u64> {
+    match source {
+        CmdSource::Tab(id) => app.tab(id).filter(|t| t.downloads).map(|t| t.id),
         CmdSource::Chrome => None,
     }
 }
@@ -1531,6 +1702,46 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
                 }
             }
         }
+        "page_fullscreen" => {
+            if let CmdSource::Tab(_) = source {
+                let on = v.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
+                app.set_page_fullscreen(on);
+            }
+        }
+        "open_downloads" => app.open_downloads_tab(),
+        "get_downloads" => {
+            if let Some(id) = downloads_tab(app, source) {
+                app.reply_downloads(id);
+            }
+        }
+        "open_download" => {
+            if downloads_tab(app, source).is_some() {
+                let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                let len = app.downloads.len();
+                if index < len {
+                    let item = app.downloads[len - 1 - index].clone();
+                    if !item.path.is_empty() && std::path::Path::new(&item.path).exists() {
+                        let _ = std::process::Command::new(&item.path).spawn();
+                    }
+                }
+            }
+        }
+        "open_downloads_folder" => {
+            if downloads_tab(app, source).is_some() {
+                use std::os::windows::process::CommandExt;
+                let folder = downloads_dir();
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(folder)
+                    .creation_flags(0x08000000)
+                    .spawn();
+            }
+        }
+        "clear_downloads" => {
+            if let Some(id) = downloads_tab(app, source) {
+                app.downloads.clear();
+                app.reply_downloads(id);
+            }
+        }
         "devtools" => {
             if let Some(wv) = app.tabs.get(app.active).and_then(|t| t.webview.as_ref()) {
                 wv.open_devtools();
@@ -1615,6 +1826,45 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
             }
         },
         UserEvent::ExitNow => {}
+        UserEvent::DownloadStarted(_tab_id, url, path) => {
+            let name = std::path::Path::new(&path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .or_else(|| url.rsplit('/').next().map(|s| s.to_string()))
+                .unwrap_or_default();
+            debug_log(&format!("download started: {url} -> {path}"));
+            app.downloads.push(DownloadItem { name, path, url, done: false, ok: true });
+            app.notify_downloads();
+        }
+        UserEvent::DownloadDone(_tab_id, url, path, ok) => {
+            debug_log(&format!("download done: {url} ok={ok} path={path:?}"));
+            let mut found = false;
+            for d in app.downloads.iter_mut().rev() {
+                if d.url == url && !d.done {
+                    if let Some(p) = &path {
+                        d.path = p.clone();
+                        d.name = std::path::Path::new(p)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| d.name.clone());
+                    }
+                    d.done = true;
+                    d.ok = ok;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                if let Some(p) = path {
+                    let name = std::path::Path::new(&p)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    app.downloads.push(DownloadItem { name, path: p, url, done: true, ok });
+                }
+            }
+            app.notify_downloads();
+        }
         UserEvent::ExternalOpen(url) => {
             debug_log(&format!("external open: {url:?}"));
             if !url.is_empty() {
@@ -1732,6 +1982,8 @@ fn main() {
         search: SearchEngine::default(),
         autofill: true,
         memory_saver: true,
+        page_fullscreen: false,
+        downloads: Vec::new(),
         vault: Vault::default(),
     };
 
@@ -1766,6 +2018,9 @@ fn main() {
     }
     if args.iter().any(|a| a == "--settings") {
         app.open_settings_tab();
+    }
+    if args.iter().any(|a| a == "--downloads") {
+        app.open_downloads_tab();
     }
     app.layout();
     app.sync_title();

@@ -75,6 +75,10 @@ rust-browser/
 15. ✅ Библиотека Chrome: каталог (uBO Lite, Dark Reader, Bitwarden, SponsorBlock, Tampermonkey),
     установка в один клик из CRX (clients2.google.com), распаковка (zip, CRX2/CRX3),
     кнопка «Перезапустить браузер»; CLI `--install-ext <id>` для проверки.
+16. ✅ Загрузки: обработчики WebView2 → страница `downloads.html` (кнопка ↓ в панели),
+    открыть файл/папку (SHGetKnownFolderPath, у пользователя D:\Downloads), очистка;
+    проверено скачиванием zip. Полноэкранный режим видео (fullscreenchange → окно
+    borderless без панели). Двойной клик по полосе вкладок убран.
 
 ## Замер RAM (12.12.2026, release)
 - Оболочка Rust: ~17–20 МБ.

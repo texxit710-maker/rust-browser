@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Загрузки</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { min-height: 100%; }
+  body {
+    font-family: "Segoe UI", system-ui, sans-serif;
+    background: #12141a;
+    background-image: radial-gradient(1000px 500px at 50% -10%, #1e2430 0%, #14171f 50%, #101218 100%);
+    color: #e8eaed;
+    padding: 34px 24px 60px;
+  }
+  .wrap { max-width: 720px; margin: 0 auto; }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 26px; }
+  .logo {
+    width: 46px; height: 46px; border-radius: 13px;
+    background: linear-gradient(135deg, #ff7a45, #fb542b 55%, #d63a13);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 24px; color: #fff;
+    box-shadow: 0 8px 24px rgba(251, 84, 43, .3);
+  }
+  h1 { font-size: 22px; font-weight: 600; }
+  .sub { color: #8d939d; font-size: 12px; margin-top: 2px; word-break: break-all; }
+  .grow { flex: 1; }
+  .btn {
+    height: 34px; padding: 0 16px; border-radius: 9px; border: none;
+    background: #fb542b; color: #fff; font: inherit; font-weight: 600; cursor: pointer;
+  }
+  .btn:hover { background: #ff6a42; }
+  .btn.alt { background: #232831; border: 1px solid #2c313c; color: #cfd4da; font-weight: 400; }
+  .btn.alt:hover { background: #2b313c; }
+  .card {
+    background: #191d24; border: 1px solid #262b34; border-radius: 14px;
+    padding: 18px 20px;
+  }
+  .list { display: flex; flex-direction: column; gap: 8px; }
+  .row {
+    display: grid; grid-template-columns: 1fr auto auto; gap: 12px;
+    align-items: center; background: #151920; border: 1px solid #232833;
+    border-radius: 9px; padding: 9px 12px;
+  }
+  .name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .path { font-size: 11px; color: #7d848e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .st { font-size: 12px; white-space: nowrap; }
+  .st.ok { color: #9fd08f; }
+  .st.wait { color: #e5a33d; }
+  .st.err { color: #f08579; }
+  .open {
+    background: #232831; border: 1px solid #2c313c; color: #cfd4da;
+    border-radius: 7px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+  }
+  .open:hover { background: #2b313c; }
+  .empty { color: #7d848e; font-size: 13px; padding: 12px 2px; }
+  ::-webkit-scrollbar { width: 10px; }
+  ::-webkit-scrollbar-thumb { background: #2c313b; border-radius: 5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">R</div>
+    <div>
+      <h1>Загрузки</h1>
+      <div class="sub" id="folder"></div>
+    </div>
+    <div class="grow"></div>
+    <button class="btn alt" id="clear">Очистить список</button>
+    <button class="btn" id="openfolder">Открыть папку</button>
+  </header>
+  <div class="card">
+    <div class="list" id="list"></div>
+    <div class="empty" id="empty">Пока ничего не скачано.</div>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+  function ipc(o) {
+    try { window.ipc.postMessage(JSON.stringify(o)); } catch (e) {}
+  }
+  var S = { downloads: [], folder: "" };
+
+  function render() {
+    var list = document.getElementById("list");
+    var empty = document.getElementById("empty");
+    document.getElementById("folder").textContent = S.folder || "";
+    list.textContent = "";
+    var items = S.downloads || [];
+    empty.style.display = items.length ? "none" : "block";
+    items.forEach(function (d, i) {
+      var row = document.createElement("div");
+      row.className = "row";
+
+      var info = document.createElement("div");
+      var name = document.createElement("div");
+      name.className = "name";
+      name.textContent = d.name || d.url || "файл";
+      name.title = d.name || "";
+      var path = document.createElement("div");
+      path.className = "path";
+      path.textContent = d.path || d.url || "";
+      path.title = d.path || d.url || "";
+      info.append(name, path);
+
+      var st = document.createElement("div");
+      st.className = "st " + (!d.done ? "wait" : d.ok ? "ok" : "err");
+      st.textContent = !d.done ? "загружается…" : d.ok ? "готово" : "ошибка";
+
+      var open = document.createElement("button");
+      open.className = "open";
+      open.textContent = "Открыть";
+      open.addEventListener("click", function () {
+        ipc({ cmd: "open_download", index: i });
+      });
+
+      row.append(info, st, open);
+      list.appendChild(row);
+    });
+  }
+
+  window.__dl = { apply: function (s) { S = s || S; render(); } };
+
+  document.getElementById("openfolder").addEventListener("click", function () {
+    ipc({ cmd: "open_downloads_folder" });
+  });
+  document.getElementById("clear").addEventListener("click", function () {
+    ipc({ cmd: "clear_downloads" });
+  });
+
+  ipc({ cmd: "get_downloads" });
+})();
+</script>
+</body>
+</html>

@@ -5,6 +5,8 @@
 mod passwords;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -12,7 +14,7 @@ use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Window, WindowBuilder};
-use wry::{PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
 use passwords::{Credential, Vault};
 
@@ -27,6 +29,17 @@ const CHROME_HTML: &str = include_str!("../ui/chrome.html");
 const START_PAGE: &str = include_str!("../ui/start.html");
 const SETTINGS_PAGE: &str = include_str!("../ui/settings.html");
 const DOWNLOADS_PAGE: &str = include_str!("../ui/downloads.html");
+const DL_BUBBLE_PAGE: &str = include_str!("../ui/dl_bubble.html");
+
+// «Облачко» загрузок: размеры панели (логические px).
+const DLB_W: f64 = 384.0;
+const DLB_HEAD: f64 = 50.0;
+const DLB_FOOT: f64 = 42.0;
+const DLB_ROW: f64 = 52.0;
+const DLB_EMPTY: f64 = 96.0;
+const DLB_MAX_ROWS: usize = 6;
+// Рамка (2px) + вертикальные отступы списка (8px).
+const DLB_CHROME: f64 = DLB_HEAD + DLB_FOOT + 10.0;
 // 64x64 RGBA, сгенерирован tools/make-icon.ps1 — иконка окна/панели задач.
 const ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
@@ -60,6 +73,10 @@ const CONTENT_INIT_JS: &str = r#"
     if (!e.ctrlKey) return;
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
     if (a) { e.preventDefault(); send({ cmd: 'new_tab', url: a.href }); }
+  }, true);
+  // Любой клик по странице закрывает «облачко» загрузок.
+  document.addEventListener('mousedown', function () {
+    send({ cmd: 'page_click' });
   }, true);
 
   var isTop = false;
@@ -328,6 +345,9 @@ enum UserEvent {
     InstallDone(u64, String, Result<(), String>),
     DownloadStarted(u64, String, String),
     DownloadDone(u64, String, Option<String>, bool),
+    DlIpc(String),
+    DlTick,
+    DlWatchEnd,
     ExitNow,
 }
 
@@ -365,6 +385,11 @@ struct DownloadItem {
     url: String,
     done: bool,
     ok: bool,
+    /// Последний известный размер файла на диске (байты).
+    size: u64,
+    /// Скорость, байт/с (считается по приросту между тиками).
+    speed: f64,
+    last_at: std::time::Instant,
 }
 
 #[derive(Clone)]
@@ -387,6 +412,10 @@ struct App {
     memory_saver: bool,
     page_fullscreen: bool,
     downloads: Vec<DownloadItem>,
+    dl_bubble: Option<WebView>,
+    dl_open: bool,
+    dl_watching: bool,
+    dl_active: Arc<AtomicBool>,
     vault: Vault,
 }
 
@@ -425,6 +454,14 @@ fn make_rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
 }
 
 fn data_dir() -> PathBuf {
+    // RB_DATA_DIR — изолированный профиль для тестовых запусков.
+    if let Ok(custom) = std::env::var("RB_DATA_DIR") {
+        if !custom.trim().is_empty() {
+            let dir = PathBuf::from(custom);
+            let _ = std::fs::create_dir_all(&dir);
+            return dir;
+        }
+    }
     let base = std::env::var("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default());
@@ -491,6 +528,20 @@ fn extensions_dir() -> PathBuf {
     let dir = data_dir().join("extensions");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// Размер файла на диске: финальный путь или Chromium-временный `.crdownload`.
+fn dl_file_size(path: &str) -> u64 {
+    if path.is_empty() {
+        return 0;
+    }
+    if let Ok(m) = std::fs::metadata(path) {
+        return m.len();
+    }
+    if let Ok(m) = std::fs::metadata(format!("{path}.crdownload")) {
+        return m.len();
+    }
+    0
 }
 
 fn extensions_snapshot() -> Vec<Value> {
@@ -709,6 +760,13 @@ fn register_as_browser() {
 }
 
 fn webview_data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("RB_DATA_DIR") {
+        if !custom.trim().is_empty() {
+            let dir = PathBuf::from(custom).join("WebView2");
+            let _ = std::fs::create_dir_all(&dir);
+            return dir;
+        }
+    }
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| data_dir());
@@ -861,6 +919,13 @@ impl App {
                 let _ = wv.set_bounds(make_rect(0.0, CHROME_H, w, content_h));
             }
         }
+        if self.dl_open {
+            let (bx, by, bw, bh) = self.dl_bubble_rect();
+            if let Some(wv) = &self.dl_bubble {
+                let _ = wv.set_bounds(make_rect(bx, by, bw, bh));
+            }
+            self.style_dl_bubble();
+        }
     }
 
     fn set_page_fullscreen(&mut self, on: bool) {
@@ -869,6 +934,7 @@ impl App {
         }
         self.page_fullscreen = on;
         if on {
+            self.hide_dl_bubble();
             let _ = self.chrome.set_visible(false);
             self.window
                 .set_fullscreen(Some(tao::window::Fullscreen::Borderless(None)));
@@ -1066,6 +1132,8 @@ impl App {
                     "url": d.url,
                     "done": d.done,
                     "ok": d.ok,
+                    "size": d.size,
+                    "speed": d.speed.round() as u64,
                 })
             })
             .collect();
@@ -1097,6 +1165,181 @@ impl App {
         }
     }
 
+    // ── «Облачко» загрузок (попап под кнопкой ↓) ───────────────────────
+
+    fn dl_bubble_size(&self) -> (f64, f64) {
+        let rows = self.downloads.len().min(DLB_MAX_ROWS);
+        let content = if rows == 0 { DLB_EMPTY } else { rows as f64 * DLB_ROW };
+        (DLB_W, content + DLB_CHROME)
+    }
+
+    fn resize_dl_bubble(&self) {
+        if !self.dl_open {
+            return;
+        }
+        let (x, y, w, h) = self.dl_bubble_rect();
+        if let Some(wv) = &self.dl_bubble {
+            let _ = wv.set_bounds(make_rect(x, y, w, h));
+        }
+        self.style_dl_bubble();
+    }
+
+    fn dl_bubble_rect(&self) -> (f64, f64, f64, f64) {
+        let scale = self.window.scale_factor().max(0.1);
+        let size = self.window.inner_size();
+        let w = (size.width as f64 / scale).max(1.0);
+        let (mut bw, bh) = self.dl_bubble_size();
+        bw = bw.min((w - 12.0).max(240.0));
+        // Правый край — под кнопкой ↓ (справа от неё ещё ⚙ и отступ панели).
+        let x = (w - 48.0 - bw).max(6.0);
+        (x, CHROME_H + 8.0, bw, bh)
+    }
+
+    fn ensure_dl_bubble(&mut self) -> bool {
+        if self.dl_bubble.is_some() {
+            return true;
+        }
+        let (x, y, w, h) = self.dl_bubble_rect();
+        let proxy = self.proxy.clone();
+        let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
+            .with_bounds(make_rect(x, y, w, h))
+            .with_html(DL_BUBBLE_PAGE)
+            .with_additional_browser_args(webview_args())
+            .with_browser_extensions_enabled(true)
+            .with_extensions_path(extensions_dir())
+            .with_devtools(true)
+            .with_ipc_handler(move |req| {
+                let _ = proxy.send_event(UserEvent::DlIpc(req.body().clone()));
+            });
+        match builder.build_as_child(&self.window) {
+            Ok(wv) => {
+                let _ = wv.set_visible(false);
+                self.dl_bubble = Some(wv);
+                debug_log("downloads bubble: created");
+                true
+            }
+            Err(e) => {
+                debug_log(&format!("downloads bubble: create failed: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Скруглённые углы и подъём над контентными webview.
+    fn style_dl_bubble(&self) {
+        let Some(wv) = &self.dl_bubble else { return };
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetWindowPos(hwnd: *mut std::ffi::c_void, after: *mut std::ffi::c_void, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+            fn SetWindowRgn(hwnd: *mut std::ffi::c_void, rgn: *mut std::ffi::c_void, redraw: i32) -> i32;
+        }
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> *mut std::ffi::c_void;
+        }
+        let scale = self.window.scale_factor().max(0.1);
+        let (_, _, bw, bh) = self.dl_bubble_rect();
+        let hwnd = wv.hwnd().0 as *mut std::ffi::c_void;
+        let pw = (bw * scale).round() as i32;
+        let ph = (bh * scale).round() as i32;
+        let rad = (24.0 * scale).round() as i32; // диаметр эллипса = радиус 12px
+        unsafe {
+            let rgn = CreateRoundRectRgn(0, 0, pw + 1, ph + 1, rad, rad);
+            if !rgn.is_null() {
+                SetWindowRgn(hwnd, rgn, 1);
+            }
+            // HWND_TOP без изменения позиции/размера.
+            SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, 0x1 | 0x2 | 0x10);
+        }
+    }
+
+    fn reply_dl_bubble(&self) {
+        if let Some(wv) = &self.dl_bubble {
+            let payload = self.downloads_snapshot();
+            let js = format!("window.__dl && window.__dl.apply({payload});");
+            let _ = wv.evaluate_script(&js);
+        }
+    }
+
+    fn show_dl_bubble(&mut self, focus: bool) {
+        if !self.ensure_dl_bubble() {
+            return;
+        }
+        let (x, y, w, h) = self.dl_bubble_rect();
+        if let Some(wv) = &self.dl_bubble {
+            let _ = wv.set_bounds(make_rect(x, y, w, h));
+            let _ = wv.set_visible(true);
+        }
+        self.dl_open = true;
+        self.style_dl_bubble();
+        self.reply_dl_bubble();
+        if focus {
+            if let Some(wv) = &self.dl_bubble {
+                let _ = wv.focus();
+            }
+        }
+        self.push_state();
+    }
+
+    fn hide_dl_bubble(&mut self) {
+        if !self.dl_open {
+            return;
+        }
+        if let Some(wv) = &self.dl_bubble {
+            let _ = wv.set_visible(false);
+        }
+        self.dl_open = false;
+        if let Some(wv) = self.tabs.get(self.active).and_then(|t| t.webview.as_ref()) {
+            let _ = wv.focus();
+        }
+        self.push_state();
+    }
+
+    fn toggle_dl_bubble(&mut self) {
+        if self.dl_open {
+            self.hide_dl_bubble();
+        } else {
+            self.show_dl_bubble(true);
+        }
+    }
+
+    fn ensure_dl_watcher(&mut self) {
+        if self.dl_watching {
+            return;
+        }
+        self.dl_watching = true;
+        let proxy = self.proxy.clone();
+        let active = self.dl_active.clone();
+        std::thread::spawn(move || {
+            while active.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                if proxy.send_event(UserEvent::DlTick).is_err() {
+                    return;
+                }
+            }
+            let _ = proxy.send_event(UserEvent::DlWatchEnd);
+        });
+    }
+
+    /// Обновляет размеры/скорость активных загрузок; true — если ещё качается.
+    fn update_dl_sizes(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let mut any = false;
+        for d in self.downloads.iter_mut().filter(|d| !d.done) {
+            any = true;
+            let s = dl_file_size(&d.path);
+            let dt = now.duration_since(d.last_at).as_secs_f64();
+            if dt >= 0.25 {
+                if s >= d.size {
+                    d.speed = (s - d.size) as f64 / dt;
+                }
+                d.size = s;
+                d.last_at = now;
+            }
+        }
+        any
+    }
+
     fn save_vault(&self) {
         let _ = passwords::save_vault(&vault_path(), &self.vault);
     }
@@ -1105,6 +1348,7 @@ impl App {
         if idx >= self.tabs.len() {
             return;
         }
+        self.hide_dl_bubble();
         if self.page_fullscreen {
             self.set_page_fullscreen(false);
         }
@@ -1336,6 +1580,8 @@ impl App {
             "canBack": active_wv.map(|w| w.can_go_back().unwrap_or(false)).unwrap_or(false),
             "canForward": active_wv.map(|w| w.can_go_forward().unwrap_or(false)).unwrap_or(false),
             "search": self.search.label(),
+            "dlOpen": self.dl_open,
+            "dlActive": self.downloads.iter().any(|d| !d.done),
         });
         let js = format!("window.__rb && window.__rb.apply({payload});");
         let _ = self.chrome.evaluate_script(&js);
@@ -1346,26 +1592,27 @@ impl App {
 enum CmdSource {
     Chrome,
     Tab(u64),
+    Bubble,
 }
 
 fn settings_tab(app: &App, source: CmdSource) -> Option<u64> {
     match source {
         CmdSource::Tab(id) => app.tab(id).filter(|t| t.settings).map(|t| t.id),
-        CmdSource::Chrome => None,
+        CmdSource::Chrome | CmdSource::Bubble => None,
     }
 }
 
 fn page_tab(app: &App, source: CmdSource) -> Option<u64> {
     match source {
         CmdSource::Tab(id) => app.tab(id).filter(|t| !t.internal).map(|t| t.id),
-        CmdSource::Chrome => None,
+        CmdSource::Chrome | CmdSource::Bubble => None,
     }
 }
 
 fn downloads_tab(app: &App, source: CmdSource) -> Option<u64> {
     match source {
         CmdSource::Tab(id) => app.tab(id).filter(|t| t.downloads).map(|t| t.id),
-        CmdSource::Chrome => None,
+        CmdSource::Chrome | CmdSource::Bubble => None,
     }
 }
 
@@ -1387,6 +1634,7 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
             }
             // Со страницы можно закрыть только свою (активную) вкладку.
             CmdSource::Tab(_) => app.close_tab(None),
+            CmdSource::Bubble => {}
         },
         "pin_tab" => {
             if matches!(source, CmdSource::Chrome) {
@@ -1708,26 +1956,61 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
                 app.set_page_fullscreen(on);
             }
         }
-        "open_downloads" => app.open_downloads_tab(),
+        "open_downloads" => {
+            // Старое поведение: открыть полную страницу. Кнопка ↓ теперь
+            // открывает облачко (toggle_dl), но команду поддерживаем.
+            app.open_downloads_tab();
+        }
+        "toggle_dl" => {
+            if let CmdSource::Chrome = source {
+                app.toggle_dl_bubble();
+            }
+        }
+        "hide_dl" => app.hide_dl_bubble(),
+        "dl_close" => {
+            if let CmdSource::Bubble = source {
+                app.hide_dl_bubble();
+            }
+        }
+        "dl_ready" => {
+            if let CmdSource::Bubble = source {
+                app.reply_dl_bubble();
+            }
+        }
+        "open_downloads_page" => {
+            if let CmdSource::Bubble = source {
+                app.open_downloads_tab();
+                app.hide_dl_bubble();
+            }
+        }
+        "page_click" => {
+            // Клик по странице — закрыть облачко.
+            if let CmdSource::Tab(_) = source {
+                app.hide_dl_bubble();
+            }
+        }
         "get_downloads" => {
             if let Some(id) = downloads_tab(app, source) {
                 app.reply_downloads(id);
             }
         }
         "open_download" => {
-            if downloads_tab(app, source).is_some() {
+            if downloads_tab(app, source).is_some() || matches!(source, CmdSource::Bubble) {
                 let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
                 let len = app.downloads.len();
                 if index < len {
                     let item = app.downloads[len - 1 - index].clone();
                     if !item.path.is_empty() && std::path::Path::new(&item.path).exists() {
                         let _ = std::process::Command::new(&item.path).spawn();
+                        if matches!(source, CmdSource::Bubble) {
+                            app.hide_dl_bubble();
+                        }
                     }
                 }
             }
         }
         "open_downloads_folder" => {
-            if downloads_tab(app, source).is_some() {
+            if downloads_tab(app, source).is_some() || matches!(source, CmdSource::Bubble) {
                 use std::os::windows::process::CommandExt;
                 let folder = downloads_dir();
                 let _ = std::process::Command::new("explorer.exe")
@@ -1740,6 +2023,11 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
             if let Some(id) = downloads_tab(app, source) {
                 app.downloads.clear();
                 app.reply_downloads(id);
+            } else if matches!(source, CmdSource::Bubble) {
+                app.downloads.clear();
+                app.reply_dl_bubble();
+                app.resize_dl_bubble();
+                app.push_state();
             }
         }
         "devtools" => {
@@ -1761,6 +2049,11 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
         UserEvent::ContentIpc(id, msg) => {
             if let Ok(v) = serde_json::from_str::<Value>(&msg) {
                 handle_cmd(app, &v, CmdSource::Tab(id));
+            }
+        }
+        UserEvent::DlIpc(msg) => {
+            if let Ok(v) = serde_json::from_str::<Value>(&msg) {
+                handle_cmd(app, &v, CmdSource::Bubble);
             }
         }
         UserEvent::Title(id, title) => {
@@ -1790,14 +2083,19 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
             }
         }
         UserEvent::Nav(id, url) => {
+            let internal_nav = url.is_empty() || url.starts_with("about:");
             if let Some(tab) = app.tab_mut(id) {
-                if url.is_empty() || url.starts_with("about:") {
+                if internal_nav {
                     tab.url.clear();
                     tab.internal = true;
                 } else {
                     tab.url = url;
                     tab.internal = false;
                 }
+            }
+            // about:blank (например, после старта скачивания) — не повод прятать облачко.
+            if !internal_nav {
+                app.hide_dl_bubble();
             }
             app.push_state();
             app.save_session();
@@ -1833,7 +2131,19 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
                 .or_else(|| url.rsplit('/').next().map(|s| s.to_string()))
                 .unwrap_or_default();
             debug_log(&format!("download started: {url} -> {path}"));
-            app.downloads.push(DownloadItem { name, path, url, done: false, ok: true });
+            app.downloads.push(DownloadItem {
+                name,
+                path,
+                url,
+                done: false,
+                ok: true,
+                size: 0,
+                speed: 0.0,
+                last_at: std::time::Instant::now(),
+            });
+            app.dl_active.store(true, Ordering::Relaxed);
+            app.ensure_dl_watcher();
+            app.show_dl_bubble(false);
             app.notify_downloads();
         }
         UserEvent::DownloadDone(_tab_id, url, path, ok) => {
@@ -1850,6 +2160,8 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
                     }
                     d.done = true;
                     d.ok = ok;
+                    d.speed = 0.0;
+                    d.size = dl_file_size(&d.path);
                     found = true;
                     break;
                 }
@@ -1860,10 +2172,45 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
                         .file_name()
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    app.downloads.push(DownloadItem { name, path: p, url, done: true, ok });
+                    let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    app.downloads.push(DownloadItem {
+                        name,
+                        path: p,
+                        url,
+                        done: true,
+                        ok,
+                        size,
+                        speed: 0.0,
+                        last_at: std::time::Instant::now(),
+                    });
                 }
             }
+            if !app.update_dl_sizes() {
+                app.dl_active.store(false, Ordering::Relaxed);
+            }
+            if app.dl_open {
+                // Высота облачка зависит от числа записей — перепозиционируем.
+                app.resize_dl_bubble();
+                app.reply_dl_bubble();
+            }
             app.notify_downloads();
+            app.push_state();
+        }
+        UserEvent::DlTick => {
+            let active = app.update_dl_sizes();
+            if app.dl_open && active {
+                app.reply_dl_bubble();
+            }
+            app.notify_downloads();
+            if !active {
+                app.dl_active.store(false, Ordering::Relaxed);
+            }
+        }
+        UserEvent::DlWatchEnd => {
+            app.dl_watching = false;
+            if app.dl_active.load(Ordering::Relaxed) {
+                app.ensure_dl_watcher();
+            }
         }
         UserEvent::ExternalOpen(url) => {
             debug_log(&format!("external open: {url:?}"));
@@ -1984,6 +2331,10 @@ fn main() {
         memory_saver: true,
         page_fullscreen: false,
         downloads: Vec::new(),
+        dl_bubble: None,
+        dl_open: false,
+        dl_watching: false,
+        dl_active: Arc::new(AtomicBool::new(false)),
         vault: Vault::default(),
     };
 
@@ -2049,6 +2400,9 @@ fn main() {
                 }
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                     app.layout();
+                }
+                WindowEvent::Focused(false) => {
+                    app.hide_dl_bubble();
                 }
                 _ => {}
             },

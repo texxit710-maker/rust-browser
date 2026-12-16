@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Загрузки</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; }
+  body {
+    font-family: "Segoe UI", system-ui, sans-serif;
+    background: #1f232b;
+    color: #e8eaed;
+    user-select: none;
+    cursor: default;
+    display: flex;
+    flex-direction: column;
+    border: 1px solid #343b47;
+    border-radius: 12px;
+  }
+  button { font: inherit; color: inherit; background: none; border: none; }
+
+  header {
+    flex: 0 0 50px;
+    height: 50px;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 8px 0 16px;
+    border-bottom: 1px solid #2a303a;
+  }
+  header h1 { font-size: 13px; font-weight: 600; flex: 1 1 auto; }
+  .hb {
+    width: 30px; height: 30px;
+    border-radius: 8px;
+    display: flex; align-items: center; justify-content: center;
+    color: #aab0b9;
+    flex: 0 0 auto;
+  }
+  .hb:hover { background: #2b313c; color: #fff; }
+  .hb svg { width: 15px; height: 15px; }
+
+  .list {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 4px 6px;
+    scrollbar-width: thin;
+    scrollbar-color: #39404c transparent;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px;
+    border-radius: 8px;
+    min-height: 52px;
+  }
+  .row:hover { background: #272c35; }
+  .row.openable { cursor: pointer; }
+  .tile {
+    width: 32px; height: 32px;
+    border-radius: 8px;
+    flex: 0 0 auto;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: .3px;
+    color: #fff;
+    text-transform: uppercase;
+  }
+  .meta { flex: 1 1 auto; min-width: 0; }
+  .nm {
+    font-size: 12.5px; font-weight: 600; line-height: 1.25;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .sub { font-size: 11px; color: #8d939d; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar {
+    height: 2px; border-radius: 2px;
+    background: #313742;
+    margin-top: 6px;
+    overflow: hidden;
+    position: relative;
+  }
+  .bar i {
+    position: absolute; top: 0; bottom: 0; left: -35%;
+    width: 35%;
+    background: #fb542b;
+    border-radius: 2px;
+    animation: slide 1.15s ease-in-out infinite;
+  }
+  @keyframes slide { 0% { left: -35%; } 100% { left: 100%; } }
+  .st { flex: 0 0 auto; display: flex; align-items: center; }
+  .st svg { width: 16px; height: 16px; }
+  .st.ok { color: #8fc97f; }
+  .st.err { color: #f08579; }
+
+  .empty {
+    height: 100%;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    gap: 7px;
+    color: #7d848e;
+  }
+  .empty svg { width: 30px; height: 30px; opacity: .75; }
+  .empty .t { font-size: 12.5px; color: #b3b9c2; }
+  .empty .s { font-size: 11px; }
+
+  footer {
+    flex: 0 0 42px;
+    height: 42px;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 8px;
+    border-top: 1px solid #2a303a;
+  }
+  footer .sp { flex: 1 1 auto; }
+  .flink {
+    padding: 6px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    color: #9aa1aa;
+    white-space: nowrap;
+  }
+  .flink:hover { background: #2b313c; color: #fff; }
+  .flink b { font-weight: 600; color: #c9ced6; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Загрузки</h1>
+    <button class="hb" id="clear" title="Очистить список">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/></svg>
+    </button>
+    <button class="hb" id="folder" title="Открыть папку загрузок">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+    </button>
+  </header>
+
+  <div class="list" id="list"></div>
+
+  <footer>
+    <button class="flink" id="all">Все загрузки <b>›</b></button>
+    <div class="sp"></div>
+    <button class="flink" id="close">Закрыть</button>
+  </footer>
+
+<script>
+(function () {
+  "use strict";
+  function ipc(o) {
+    try { window.ipc.postMessage(JSON.stringify(o)); } catch (e) {}
+  }
+  var S = { downloads: [], folder: "" };
+
+  var CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5 5L20 6.5"/></svg>';
+  var FAIL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + " Б";
+    var units = ["КБ", "МБ", "ГБ", "ТБ"];
+    var v = n / 1024, i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    var s = v >= 100 ? String(Math.round(v)) : v.toFixed(1);
+    return s.replace(".", ",") + " " + units[i];
+  }
+  function extOf(name) {
+    var m = /\.([a-z0-9]{1,5})$/i.exec(name || "");
+    return m ? m[1].toLowerCase() : "";
+  }
+  function tileColor(ext) {
+    var palette = ["#e05d44", "#3f7fd9", "#3f9d62", "#b07a2a", "#8a5fc7", "#2e8f96", "#c14f7c", "#5a6b7d"];
+    var h = 0;
+    for (var i = 0; i < ext.length; i++) h = (h * 31 + ext.charCodeAt(i)) >>> 0;
+    return palette[h % palette.length];
+  }
+
+  function rowFor(d, i) {
+    var name = d.name || "файл";
+    var ext = extOf(name);
+
+    var row = document.createElement("div");
+    row.className = "row" + (d.done && d.ok ? " openable" : "");
+    row.title = name + (d.path ? "\n" + d.path : "");
+
+    var tile = document.createElement("div");
+    tile.className = "tile";
+    tile.style.background = tileColor(ext);
+    tile.textContent = ext ? ext.slice(0, 4) : "•";
+
+    var meta = document.createElement("div");
+    meta.className = "meta";
+    var nm = document.createElement("div");
+    nm.className = "nm";
+    nm.textContent = name;
+    meta.appendChild(nm);
+
+    var sub = document.createElement("div");
+    sub.className = "sub";
+    if (!d.done) {
+      var parts = [];
+      if (d.size) parts.push(fmtBytes(d.size));
+      if (d.speed && d.speed > 1024) parts.push(fmtBytes(d.speed) + "/с");
+      sub.textContent = parts.length ? parts.join(" · ") : "Скачивание…";
+      var bar = document.createElement("div");
+      bar.className = "bar";
+      bar.appendChild(document.createElement("i"));
+      meta.appendChild(sub);
+      meta.appendChild(bar);
+    } else if (d.ok) {
+      sub.textContent = "Готово" + (d.size ? " · " + fmtBytes(d.size) : "");
+      meta.appendChild(sub);
+    } else {
+      sub.textContent = "Не удалось скачать";
+      meta.appendChild(sub);
+    }
+    row.appendChild(tile);
+    row.appendChild(meta);
+
+    var st = document.createElement("div");
+    if (d.done) {
+      st.className = "st " + (d.ok ? "ok" : "err");
+      st.innerHTML = d.ok ? CHECK : FAIL;
+      row.appendChild(st);
+    }
+
+    if (d.done && d.ok) {
+      row.addEventListener("click", function () { ipc({ cmd: "open_download", index: i }); });
+    }
+    return row;
+  }
+
+  function render() {
+    var list = document.getElementById("list");
+    list.textContent = "";
+    var items = S.downloads || [];
+    if (!items.length) {
+      var e = document.createElement("div");
+      e.className = "empty";
+      e.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16.2A4.5 4.5 0 0 0 17.5 8h-1.1A7 7 0 1 0 4 14.9"/><path d="M12 12v7"/><path d="M9 16l3 3 3-3"/></svg>' +
+        '<div class="t">Пока нет загрузок</div>' +
+        '<div class="s">Скачанные файлы появятся здесь</div>';
+      list.appendChild(e);
+      return;
+    }
+    items.forEach(function (d, i) { list.appendChild(rowFor(d, i)); });
+  }
+
+  window.__dl = { apply: function (s) { if (s && Array.isArray(s.downloads)) { S = s; render(); } } };
+
+  document.getElementById("folder").addEventListener("click", function () {
+    ipc({ cmd: "open_downloads_folder" });
+  });
+  document.getElementById("clear").addEventListener("click", function () {
+    ipc({ cmd: "clear_downloads" });
+  });
+  document.getElementById("all").addEventListener("click", function () {
+    ipc({ cmd: "open_downloads_page" });
+  });
+  document.getElementById("close").addEventListener("click", function () {
+    ipc({ cmd: "dl_close" });
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") ipc({ cmd: "dl_close" });
+  });
+  document.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+
+  ipc({ cmd: "dl_ready" });
+})();
+</script>
+</body>
+</html>

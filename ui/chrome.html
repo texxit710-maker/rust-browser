@@ -131,6 +131,15 @@
   .nb:active:not(:disabled) { background: #2e3440; }
   .nb:disabled { opacity: .32; }
   .nb svg { width: 16px; height: 16px; }
+  .nb.on { background: #2e3440; color: #fff; }
+  #dlbtn { position: relative; }
+  #dlbtn.busy::after {
+    content: "";
+    position: absolute; right: 6px; top: 6px;
+    width: 7px; height: 7px; border-radius: 50%;
+    background: #fb542b;
+    box-shadow: 0 0 0 2px #1a1d23;
+  }
 
   #omni {
     flex: 1 1 auto;
@@ -251,6 +260,7 @@
   const btnBack = $("back");
   const btnFwd = $("forward");
   const btnReload = $("reload");
+  const dlbtn = $("dlbtn");
   const security = $("security");
   const reloadIcon = btnReload.innerHTML;
 
@@ -404,6 +414,9 @@
     engine.textContent = google ? "G" : "Я";
     engine.className = google ? "google" : "yandex";
     engine.title = google ? "Поиск: Google (клик — сменить)" : "Поиск: Яндекс (клик — сменить)";
+
+    dlbtn.classList.toggle("on", !!S.dlOpen);
+    dlbtn.classList.toggle("busy", !!S.dlActive && !S.dlOpen);
   }
 
   window.__rb = {
@@ -421,7 +434,7 @@
   };
 
   $("newtab").addEventListener("click", () => send({ cmd: "new_tab" }));
-  $("dlbtn").addEventListener("click", () => send({ cmd: "open_downloads" }));
+  dlbtn.addEventListener("click", () => send({ cmd: "toggle_dl" }));
   $("settings").addEventListener("click", () => send({ cmd: "open_settings" }));
 
   $("tabbar").addEventListener("contextmenu", (e) => {
@@ -431,9 +444,17 @@
       { label: "Новая вкладка", action: () => send({ cmd: "new_tab" }) },
     ]);
   });
-  document.addEventListener("click", hideCtx);
+  document.addEventListener("click", (e) => {
+    hideCtx();
+    // Клик мимо кнопки ↓ закрывает облачко загрузок.
+    if (e.target.closest && e.target.closest("#dlbtn")) return;
+    send({ cmd: "hide_dl" });
+  });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") hideCtx();
+    if (e.key === "Escape") {
+      hideCtx();
+      send({ cmd: "hide_dl" });
+    }
   });
   $("engine").addEventListener("click", () => {
     send({ cmd: "set_search", engine: S.search === "google" ? "yandex" : "google" });

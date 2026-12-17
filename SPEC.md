@@ -46,6 +46,7 @@ rust-browser/
 - `SessionData { tabs: [url | ""], active: usize, search: "yandex"|"google" }` →
   `%APPDATA%\RustBrowser\session.json`.
 - Куки/логины — общий WebView2-контекст в `%LOCALAPPDATA%\RustBrowser\WebView2`.
+- `%APPDATA%\RustBrowser\downloads.json` — история загрузок (name/path/url/ok/size/total, до 40).
 
 ## Чек-лист MVP
 1. ✅ Окно + chrome UI + один контентный WebView2.
@@ -88,6 +89,12 @@ rust-browser/
     клик мимо (chrome/страница), Esc, повторный клик по ↓, смена вкладки, фуллскрин,
     потеря фокуса окна. Скругление — SetWindowRgn, поверх контента — SetWindowPos(HWND_TOP).
     Оранжевая точка на ↓ при активной загрузке. `RB_DATA_DIR` — изолированный профиль для тестов.
+18. ✅ Загрузки v0.10.0: процент и «X из Y» (полный размер через HEAD/Range-probe в фоне,
+    если сервер отдаёт Content-Length) + заполняющаяся полоса; история загрузок в
+    `downloads.json` (переживает перезапуск, до 40 записей, «Файл удалён с диска» для
+    пропавших); «Показать в папке» (explorer /select), «Повторить» для неудачных/удалённых;
+    «Открыть» — только для завершённого существующего файла; Ctrl+J — облачко;
+    страница downloads.html на новых данных и живёт во время загрузки.
 
 ## Замер RAM (12.12.2026, release)
 - Оболочка Rust: ~17–20 МБ.

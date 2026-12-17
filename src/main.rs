@@ -57,6 +57,7 @@ const CONTENT_INIT_JS: &str = r#"
     if (e.ctrlKey && !e.shiftKey && k === 't') cmd = 'new_tab';
     else if (e.ctrlKey && !e.shiftKey && k === 'w') cmd = 'close_tab';
     else if (e.ctrlKey && k === 'l') cmd = 'focus_addr';
+    else if (e.ctrlKey && !e.shiftKey && k === 'j') cmd = 'toggle_dl';
     else if (k === 'f5' || (e.ctrlKey && k === 'r')) cmd = 'reload';
     else if (e.altKey && e.key === 'ArrowLeft') cmd = 'back';
     else if (e.altKey && e.key === 'ArrowRight') cmd = 'forward';
@@ -345,6 +346,7 @@ enum UserEvent {
     InstallDone(u64, String, Result<(), String>),
     DownloadStarted(u64, String, String),
     DownloadDone(u64, String, Option<String>, bool),
+    DownloadTotal(String, u64),
     DlIpc(String),
     DlTick,
     DlWatchEnd,
@@ -387,6 +389,8 @@ struct DownloadItem {
     ok: bool,
     /// Последний известный размер файла на диске (байты).
     size: u64,
+    /// Полный размер (Content-Length), если удалось узнать; для % и «из X».
+    total: Option<u64>,
     /// Скорость, байт/с (считается по приросту между тиками).
     speed: f64,
     last_at: std::time::Instant,
@@ -542,6 +546,109 @@ fn dl_file_size(path: &str) -> u64 {
         return m.len();
     }
     0
+}
+
+// ── История загрузок (переживает перезапуск) ───────────────────────────
+
+#[derive(Serialize, Deserialize)]
+struct SavedDownload {
+    name: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    total: Option<u64>,
+}
+
+const DL_HISTORY_MAX: usize = 40;
+
+fn downloads_store_path() -> PathBuf {
+    data_dir().join("downloads.json")
+}
+
+fn load_downloads() -> Vec<DownloadItem> {
+    let raw = std::fs::read_to_string(downloads_store_path()).unwrap_or_default();
+    let raw = raw.trim_start_matches('\u{feff}');
+    let list: Vec<SavedDownload> = serde_json::from_str(raw).unwrap_or_default();
+    list.into_iter()
+        .take(DL_HISTORY_MAX)
+        .map(|s| DownloadItem {
+            name: s.name,
+            path: s.path,
+            url: s.url,
+            done: true,
+            ok: s.ok,
+            size: s.size,
+            total: s.total.or(Some(s.size)),
+            speed: 0.0,
+            last_at: std::time::Instant::now(),
+        })
+        .collect()
+}
+
+fn save_downloads(items: &[DownloadItem]) {
+    let mut list: Vec<SavedDownload> = items
+        .iter()
+        .filter(|d| d.done)
+        .map(|d| SavedDownload {
+            name: d.name.clone(),
+            path: d.path.clone(),
+            url: d.url.clone(),
+            ok: d.ok,
+            size: d.size,
+            total: d.total,
+        })
+        .collect();
+    if list.len() > DL_HISTORY_MAX {
+        list.drain(0..list.len() - DL_HISTORY_MAX);
+    }
+    if let Ok(s) = serde_json::to_string(&list) {
+        let _ = std::fs::write(downloads_store_path(), s);
+    }
+}
+
+/// Узнаёт полный размер файла по URL (Content-Length): HEAD, затем Range-запрос.
+/// Нужен только для процента/«из X»: не вышло — облачко покажет просто байты.
+fn probe_content_length(url: &str) -> Option<u64> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(4))
+        .timeout(std::time::Duration::from_secs(8))
+        .redirects(8)
+        .build();
+    let parse_total = |v: &str| -> Option<u64> {
+        v.trim().parse::<u64>().ok().filter(|n| *n > 0)
+    };
+    if let Ok(resp) = agent.head(url).call() {
+        if let Some(n) = resp.header("content-length").and_then(parse_total) {
+            return Some(n);
+        }
+        if let Some(n) = resp
+            .header("content-range")
+            .and_then(|cr| cr.rsplit('/').next())
+            .and_then(parse_total)
+        {
+            return Some(n);
+        }
+    }
+    // Некоторые серверы не любят HEAD — пробуем один байт через Range.
+    if let Ok(resp) = agent.get(url).set("Range", "bytes=0-0").call() {
+        if let Some(n) = resp
+            .header("content-range")
+            .and_then(|cr| cr.rsplit('/').next())
+            .and_then(parse_total)
+        {
+            return Some(n);
+        }
+    }
+    None
 }
 
 fn extensions_snapshot() -> Vec<Value> {
@@ -1126,6 +1233,8 @@ impl App {
             .iter()
             .rev()
             .map(|d| {
+                let missing =
+                    d.done && d.ok && (d.path.is_empty() || !std::path::Path::new(&d.path).exists());
                 json!({
                     "name": d.name,
                     "path": d.path,
@@ -1133,7 +1242,9 @@ impl App {
                     "done": d.done,
                     "ok": d.ok,
                     "size": d.size,
+                    "total": d.total,
                     "speed": d.speed.round() as u64,
+                    "missing": missing,
                 })
             })
             .collect();
@@ -1962,8 +2073,10 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
             app.open_downloads_tab();
         }
         "toggle_dl" => {
-            if let CmdSource::Chrome = source {
-                app.toggle_dl_bubble();
+            // ↓ в панели (Chrome) и Ctrl+J со страницы.
+            match source {
+                CmdSource::Chrome | CmdSource::Tab(_) => app.toggle_dl_bubble(),
+                CmdSource::Bubble => {}
             }
         }
         "hide_dl" => app.hide_dl_bubble(),
@@ -2000,11 +2113,46 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
                 let len = app.downloads.len();
                 if index < len {
                     let item = app.downloads[len - 1 - index].clone();
-                    if !item.path.is_empty() && std::path::Path::new(&item.path).exists() {
+                    // Только завершённый и успешный файл: недоскачанное не открываем.
+                    if item.done
+                        && item.ok
+                        && !item.path.is_empty()
+                        && std::path::Path::new(&item.path).exists()
+                    {
                         let _ = std::process::Command::new(&item.path).spawn();
                         if matches!(source, CmdSource::Bubble) {
                             app.hide_dl_bubble();
                         }
+                    }
+                }
+            }
+        }
+        "show_download_folder" => {
+            // «Показать в папке»: открыть проводник с выделенным файлом.
+            if downloads_tab(app, source).is_some() || matches!(source, CmdSource::Bubble) {
+                let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                let len = app.downloads.len();
+                if index < len {
+                    let item = app.downloads[len - 1 - index].clone();
+                    if !item.path.is_empty() && std::path::Path::new(&item.path).exists() {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg(format!("/select,\"{}\"", item.path))
+                            .creation_flags(0x08000000)
+                            .spawn();
+                    }
+                }
+            }
+        }
+        "retry_download" => {
+            // Повторить: открыть URL заново — WebView2 начнёт скачивание снова.
+            if downloads_tab(app, source).is_some() || matches!(source, CmdSource::Bubble) {
+                let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                let len = app.downloads.len();
+                if index < len {
+                    let item = app.downloads[len - 1 - index].clone();
+                    if item.url.starts_with("http://") || item.url.starts_with("https://") {
+                        app.open_tab(TabInit::Url(item.url), false, true);
                     }
                 }
             }
@@ -2022,9 +2170,12 @@ fn handle_cmd(app: &mut App, v: &Value, source: CmdSource) {
         "clear_downloads" => {
             if let Some(id) = downloads_tab(app, source) {
                 app.downloads.clear();
+                save_downloads(&app.downloads);
                 app.reply_downloads(id);
+                app.push_state();
             } else if matches!(source, CmdSource::Bubble) {
                 app.downloads.clear();
+                save_downloads(&app.downloads);
                 app.reply_dl_bubble();
                 app.resize_dl_bubble();
                 app.push_state();
@@ -2131,6 +2282,16 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
                 .or_else(|| url.rsplit('/').next().map(|s| s.to_string()))
                 .unwrap_or_default();
             debug_log(&format!("download started: {url} -> {path}"));
+            // Полный размер (для процента) узнаём в фоне — не блокируя старт.
+            {
+                let probe_url = url.clone();
+                let probe_proxy = app.proxy.clone();
+                std::thread::spawn(move || {
+                    if let Some(total) = probe_content_length(&probe_url) {
+                        let _ = probe_proxy.send_event(UserEvent::DownloadTotal(probe_url, total));
+                    }
+                });
+            }
             app.downloads.push(DownloadItem {
                 name,
                 path,
@@ -2138,6 +2299,7 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
                 done: false,
                 ok: true,
                 size: 0,
+                total: None,
                 speed: 0.0,
                 last_at: std::time::Instant::now(),
             });
@@ -2145,6 +2307,23 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
             app.ensure_dl_watcher();
             app.show_dl_bubble(false);
             app.notify_downloads();
+        }
+        UserEvent::DownloadTotal(url, total) => {
+            let mut changed = false;
+            for d in app.downloads.iter_mut().rev() {
+                if d.url == url && !d.done && d.total.is_none() {
+                    d.total = Some(total);
+                    changed = true;
+                    break;
+                }
+            }
+            if changed {
+                debug_log(&format!("download total: {url} = {total}"));
+                if app.dl_open {
+                    app.reply_dl_bubble();
+                }
+                app.notify_downloads();
+            }
         }
         UserEvent::DownloadDone(_tab_id, url, path, ok) => {
             debug_log(&format!("download done: {url} ok={ok} path={path:?}"));
@@ -2162,6 +2341,9 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
                     d.ok = ok;
                     d.speed = 0.0;
                     d.size = dl_file_size(&d.path);
+                    if d.total.is_none() && ok && d.size > 0 {
+                        d.total = Some(d.size);
+                    }
                     found = true;
                     break;
                 }
@@ -2180,11 +2362,13 @@ fn handle_user_event(app: &mut App, ev: UserEvent) {
                         done: true,
                         ok,
                         size,
+                        total: if ok && size > 0 { Some(size) } else { None },
                         speed: 0.0,
                         last_at: std::time::Instant::now(),
                     });
                 }
             }
+            save_downloads(&app.downloads);
             if !app.update_dl_sizes() {
                 app.dl_active.store(false, Ordering::Relaxed);
             }
@@ -2339,6 +2523,7 @@ fn main() {
     };
 
     app.vault = passwords::load_vault(&vault_path());
+    app.downloads = load_downloads();
 
     // Восстановление сессии или стартовая вкладка.
     let session = if start_url.is_some() { SessionData::default() } else { load_session() };

@@ -13,14 +13,15 @@
     color: #e8eaed;
     padding: 34px 24px 60px;
   }
-  .wrap { max-width: 720px; margin: 0 auto; }
-  header { display: flex; align-items: center; gap: 14px; margin-bottom: 26px; }
+  .wrap { max-width: 760px; margin: 0 auto; }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 24px; }
   .logo {
     width: 46px; height: 46px; border-radius: 13px;
     background: linear-gradient(135deg, #ff7a45, #fb542b 55%, #d63a13);
     display: flex; align-items: center; justify-content: center;
     font-weight: 800; font-size: 24px; color: #fff;
     box-shadow: 0 8px 24px rgba(251, 84, 43, .3);
+    flex: 0 0 auto;
   }
   h1 { font-size: 22px; font-weight: 600; }
   .sub { color: #8d939d; font-size: 12px; margin-top: 2px; word-break: break-all; }
@@ -28,32 +29,55 @@
   .btn {
     height: 34px; padding: 0 16px; border-radius: 9px; border: none;
     background: #fb542b; color: #fff; font: inherit; font-weight: 600; cursor: pointer;
+    white-space: nowrap;
   }
   .btn:hover { background: #ff6a42; }
   .btn.alt { background: #232831; border: 1px solid #2c313c; color: #cfd4da; font-weight: 400; }
   .btn.alt:hover { background: #2b313c; }
+  .btn:disabled { opacity: .4; cursor: default; }
   .card {
     background: #191d24; border: 1px solid #262b34; border-radius: 14px;
-    padding: 18px 20px;
+    padding: 10px;
   }
-  .list { display: flex; flex-direction: column; gap: 8px; }
+  .list { display: flex; flex-direction: column; gap: 2px; }
   .row {
-    display: grid; grid-template-columns: 1fr auto auto; gap: 12px;
-    align-items: center; background: #151920; border: 1px solid #232833;
-    border-radius: 9px; padding: 9px 12px;
+    display: flex; align-items: center; gap: 12px;
+    padding: 10px 12px; border-radius: 10px;
+    background: transparent;
   }
+  .row:hover { background: #1f242d; }
+  .tile {
+    width: 36px; height: 36px; border-radius: 9px; flex: 0 0 auto;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 10px; font-weight: 700; letter-spacing: .3px; color: #fff;
+    text-transform: uppercase;
+  }
+  .tile.gone { background: #3a4150; color: #9aa1aa; }
+  .meta { flex: 1 1 auto; min-width: 0; }
   .name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .path { font-size: 11px; color: #7d848e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .st { font-size: 12px; white-space: nowrap; }
+  .path { font-size: 11px; color: #7d848e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; }
+  .st { font-size: 11.5px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .st.ok { color: #9fd08f; }
   .st.wait { color: #e5a33d; }
   .st.err { color: #f08579; }
-  .open {
-    background: #232831; border: 1px solid #2c313c; color: #cfd4da;
-    border-radius: 7px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+  .st.gone { color: #8d939d; }
+  .bar { height: 3px; border-radius: 2px; background: #2b313c; margin-top: 6px; overflow: hidden; position: relative; max-width: 420px; }
+  .bar.indet i {
+    position: absolute; top: 0; bottom: 0; left: -35%; width: 35%;
+    background: #fb542b; border-radius: 2px; animation: slide 1.15s ease-in-out infinite;
   }
-  .open:hover { background: #2b313c; }
-  .empty { color: #7d848e; font-size: 13px; padding: 12px 2px; }
+  .bar.det i { position: absolute; top: 0; bottom: 0; left: 0; background: #fb542b; border-radius: 2px; transition: width .5s linear; }
+  @keyframes slide { 0% { left: -35%; } 100% { left: 100%; } }
+  .acts { display: flex; gap: 6px; flex: 0 0 auto; }
+  .ab {
+    background: #232831; border: 1px solid #2c313c; color: #cfd4da;
+    border-radius: 7px; padding: 5px 11px; font-size: 12px; cursor: pointer; white-space: nowrap;
+  }
+  .ab:hover { background: #2b313c; }
+  .ab:disabled { opacity: .35; cursor: default; }
+  .ab.primary { background: #fb542b; border-color: #fb542b; color: #fff; font-weight: 600; }
+  .ab.primary:hover:not(:disabled) { background: #ff6a42; }
+  .empty { color: #7d848e; font-size: 13px; padding: 26px 12px; text-align: center; }
   ::-webkit-scrollbar { width: 10px; }
   ::-webkit-scrollbar-thumb { background: #2c313b; border-radius: 5px; }
 </style>
@@ -72,7 +96,7 @@
   </header>
   <div class="card">
     <div class="list" id="list"></div>
-    <div class="empty" id="empty">Пока ничего не скачано.</div>
+    <div class="empty" id="empty" hidden>Пока ничего не скачано.</div>
   </div>
 </div>
 <script>
@@ -83,45 +107,126 @@
   }
   var S = { downloads: [], folder: "" };
 
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + " Б";
+    var units = ["КБ", "МБ", "ГБ", "ТБ"];
+    var v = n / 1024, i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    var s = v >= 100 ? String(Math.round(v)) : v.toFixed(1);
+    return s.replace(".", ",") + " " + units[i];
+  }
+  function extOf(name) {
+    var m = /\.([a-z0-9]{1,5})$/i.exec(name || "");
+    return m ? m[1].toLowerCase() : "";
+  }
+  function tileColor(ext) {
+    var palette = ["#e05d44", "#3f7fd9", "#3f9d62", "#b07a2a", "#8a5fc7", "#2e8f96", "#c14f7c", "#5a6b7d"];
+    var h = 0;
+    for (var i = 0; i < ext.length; i++) h = (h * 31 + ext.charCodeAt(i)) >>> 0;
+    return palette[h % palette.length];
+  }
+
   function render() {
     var list = document.getElementById("list");
     var empty = document.getElementById("empty");
     document.getElementById("folder").textContent = S.folder || "";
     list.textContent = "";
     var items = S.downloads || [];
-    empty.style.display = items.length ? "none" : "block";
+    empty.hidden = items.length > 0;
     items.forEach(function (d, i) {
+      var name = d.name || d.url || "файл";
+      var ext = extOf(name);
+      var gone = !!d.missing;
+      var failed = d.done && !d.ok;
+      var openable = d.done && d.ok && !gone;
+
       var row = document.createElement("div");
       row.className = "row";
 
-      var info = document.createElement("div");
-      var name = document.createElement("div");
-      name.className = "name";
-      name.textContent = d.name || d.url || "файл";
-      name.title = d.name || "";
+      var tile = document.createElement("div");
+      tile.className = "tile" + (gone ? " gone" : "");
+      if (!gone) tile.style.background = tileColor(ext);
+      tile.textContent = ext ? ext.slice(0, 4) : "•";
+
+      var meta = document.createElement("div");
+      meta.className = "meta";
+      var nm = document.createElement("div");
+      nm.className = "name";
+      nm.textContent = name;
+      nm.title = name;
       var path = document.createElement("div");
       path.className = "path";
       path.textContent = d.path || d.url || "";
       path.title = d.path || d.url || "";
-      info.append(name, path);
+      meta.appendChild(nm);
+      meta.appendChild(path);
 
       var st = document.createElement("div");
-      st.className = "st " + (!d.done ? "wait" : d.ok ? "ok" : "err");
-      st.textContent = !d.done ? "загружается…" : d.ok ? "готово" : "ошибка";
+      if (!d.done) {
+        var pct = null;
+        if (d.total && d.total > 0) pct = Math.max(0, Math.min(100, Math.round((d.size || 0) * 100 / d.total)));
+        var parts = [];
+        if (pct !== null) parts.push(fmtBytes(d.size) + " из " + fmtBytes(d.total));
+        else if (d.size) parts.push(fmtBytes(d.size));
+        if (d.speed && d.speed > 1024) parts.push(fmtBytes(d.speed) + "/с");
+        if (pct !== null) parts.push(pct + "%");
+        st.className = "st wait";
+        st.textContent = parts.length ? parts.join(" · ") : "загружается…";
+        var bar = document.createElement("div");
+        bar.className = "bar " + (pct !== null ? "det" : "indet");
+        var fill = document.createElement("i");
+        if (pct !== null) fill.style.width = pct + "%";
+        bar.appendChild(fill);
+        meta.appendChild(st);
+        meta.appendChild(bar);
+      } else if (openable) {
+        st.className = "st ok";
+        st.textContent = "Готово" + (d.size ? " · " + fmtBytes(d.size) : "");
+        meta.appendChild(st);
+      } else if (gone) {
+        st.className = "st gone";
+        st.textContent = "Файл удалён с диска";
+        meta.appendChild(st);
+      } else {
+        st.className = "st err";
+        st.textContent = "Не удалось скачать";
+        meta.appendChild(st);
+      }
 
-      var open = document.createElement("button");
-      open.className = "open";
-      open.textContent = "Открыть";
-      open.addEventListener("click", function () {
-        ipc({ cmd: "open_download", index: i });
-      });
+      var acts = document.createElement("div");
+      acts.className = "acts";
+      var bOpen = document.createElement("button");
+      bOpen.className = "ab primary";
+      bOpen.textContent = "Открыть";
+      bOpen.disabled = !openable;
+      bOpen.addEventListener("click", function () { ipc({ cmd: "open_download", index: i }); });
+      acts.appendChild(bOpen);
+      if (openable) {
+        var bShow = document.createElement("button");
+        bShow.className = "ab";
+        bShow.textContent = "В папке";
+        bShow.title = "Показать файл в проводнике";
+        bShow.addEventListener("click", function () { ipc({ cmd: "show_download_folder", index: i }); });
+        acts.appendChild(bShow);
+      }
+      if (gone || failed) {
+        var bRetry = document.createElement("button");
+        bRetry.className = "ab";
+        bRetry.textContent = "Повторить";
+        bRetry.title = "Скачать заново";
+        bRetry.addEventListener("click", function () { ipc({ cmd: "retry_download", index: i }); });
+        acts.appendChild(bRetry);
+      }
 
-      row.append(info, st, open);
+      row.appendChild(tile);
+      row.appendChild(meta);
+      row.appendChild(acts);
       list.appendChild(row);
     });
   }
 
-  window.__dl = { apply: function (s) { S = s || S; render(); } };
+  window.__dl = { apply: function (s) { if (s && Array.isArray(s.downloads)) { S = s; render(); } } };
 
   document.getElementById("openfolder").addEventListener("click", function () {
     ipc({ cmd: "open_downloads_folder" });
@@ -131,6 +236,11 @@
   });
 
   ipc({ cmd: "get_downloads" });
+  // Живое обновление, пока есть активные загрузки (на случай пропущенного push).
+  setInterval(function () {
+    if (!(S.downloads || []).some(function (d) { return !d.done; })) return;
+    ipc({ cmd: "get_downloads" });
+  }, 1500);
 })();
 </script>
 </body>

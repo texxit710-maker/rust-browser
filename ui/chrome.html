@@ -482,6 +482,8 @@
       e.preventDefault(); addr.focus(); addr.select();
     } else if (e.ctrlKey && k === "t" && !e.shiftKey) {
       e.preventDefault(); send({ cmd: "new_tab" });
+    } else if (e.ctrlKey && k === "j" && !e.shiftKey) {
+      e.preventDefault(); send({ cmd: "toggle_dl" });
     } else if (e.ctrlKey && k === "w" && !e.shiftKey) {
       e.preventDefault(); send({ cmd: "close_tab" });
     } else if (k === "f5" || (e.ctrlKey && k === "r")) {

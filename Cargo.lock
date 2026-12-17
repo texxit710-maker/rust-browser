@@ -1986,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "rust-browser"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
